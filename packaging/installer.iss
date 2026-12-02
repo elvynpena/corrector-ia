@@ -1,4 +1,5 @@
-; Instalador de Corrector IA (Inno Setup 6). Lo ejecuta build.ps1.
+﻿; Instalador de Corrector IA (Inno Setup 6). Lo ejecuta build.ps1.
+; Incluye el programa y el motor de IA (carpeta engine); los modelos se descargan desde Ajustes.
 ; No necesita permisos de administrador: se instala solo para el usuario actual.
 
 #define MyAppName "Corrector IA"
@@ -48,3 +49,21 @@ Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: 
 
 [Run]
 Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#MyAppName}}"; Flags: nowait postinstall skipifsilent
+
+[Code]
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+var
+  ModelsDir: String;
+begin
+  if CurUninstallStep = usPostUninstall then
+  begin
+    ModelsDir := ExpandConstant('{localappdata}\CorrectorIA');
+    if DirExists(ModelsDir) and not UninstallSilent then
+      if MsgBox('¿Borrar también los modelos de IA descargados y la configuración?' + #13#10 +
+                '(Pueden ocupar varios GB.)', mbConfirmation, MB_YESNO) = IDYES then
+      begin
+        DelTree(ModelsDir, True, True, True);
+        DelTree(ExpandConstant('{userappdata}\CorrectorIA'), True, True, True);
+      end;
+  end;
+end;

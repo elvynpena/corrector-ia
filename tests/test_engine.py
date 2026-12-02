@@ -1,0 +1,137 @@
+"""Prueba la gestión del motor con un llama-server falso (no necesita modelos reales)."""
+
+import os
+import stat
+import sys
+import time
+
+import pytest
+
+from corrector_ia.engine import EXE_NAME, EngineError, LocalEngine
+from corrector_ia.llm import LLMClient
+
+pytestmark = pytest.mark.skipif(os.name == "nt", reason="el servidor falso es un script de Unix")
+
+FAKE_SERVER = f"""#!{sys.executable}
+import json, sys
+from http.server import BaseHTTPRequestHandler, HTTPServer
+
+args = sys.argv[1:]
+port = int(args[args.index("--port") + 1])
+ngl = args[args.index("-ngl") + 1]
+model = args[args.index("-m") + 1]
+
+class H(BaseHTTPRequestHandler):
+    def log_message(self, *a):
+        pass
+    def _send(self, obj):
+        data = json.dumps(obj).encode()
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+    def do_GET(self):
+        self._send({{"status": "ok"}})
+    def do_POST(self):
+        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        text = body["messages"][-1]["content"]
+        self._send({{"choices": [{{"message": {{"content": f"ngl={{ngl}} model={{model}} " + text}}}}]}})
+
+HTTPServer(("127.0.0.1", port), H).serve_forever()
+"""
+
+BROKEN_SERVER = "#!/bin/sh\necho 'vulkan: no device' >&2\nexit 3\n"
+
+
+def _install(engine_dir, build, script):
+    exe = engine_dir / build / EXE_NAME
+    exe.parent.mkdir(parents=True)
+    exe.write_text(script)
+    exe.chmod(exe.stat().st_mode | stat.S_IEXEC)
+
+
+@pytest.fixture
+def model(tmp_path):
+    path = tmp_path / "m.gguf"
+    path.write_bytes(b"GGUF")
+    return path
+
+
+@pytest.fixture(autouse=True)
+def no_proxy(monkeypatch):
+    for var in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"):
+        monkeypatch.delenv(var, raising=False)
+
+
+def test_starts_and_answers(tmp_path, model):
+    engine_dir = tmp_path / "engine"
+    _install(engine_dir, "cpu", FAKE_SERVER)
+    engine = LocalEngine(engine_dir, log_path=tmp_path / "motor.log", start_timeout=20)
+    try:
+        url = engine.ensure_running(model, gpu=True)
+        assert engine.active_build == "cpu" and not engine.uses_gpu()
+        client = LLMClient({"provider": "openai", "base_url": url + "/v1", "model": "local"})
+        assert client.chat("s", "hola") == f"ngl=0 model={model} hola"
+        # Misma configuración: reutiliza el proceso.
+        proc = engine.proc
+        assert engine.ensure_running(model, gpu=True) == url and engine.proc is proc
+    finally:
+        engine.stop()
+    assert not engine.is_running()
+
+
+def test_falls_back_to_cpu_when_gpu_build_fails(tmp_path, model):
+    engine_dir = tmp_path / "engine"
+    _install(engine_dir, "vulkan", BROKEN_SERVER)
+    _install(engine_dir, "cpu", FAKE_SERVER)
+    log_path = tmp_path / "motor.log"
+    engine = LocalEngine(engine_dir, log_path=log_path, start_timeout=20)
+    try:
+        engine.ensure_running(model, gpu=True)
+        assert engine.active_build == "cpu"
+        assert "no device" in log_path.read_text()
+        # La versión de GPU que falló no se vuelve a intentar.
+        assert [b.name for b in engine.available_builds(gpu=True)] == ["cpu"]
+    finally:
+        engine.stop()
+
+
+def test_uses_gpu_build_when_it_works(tmp_path, model):
+    engine_dir = tmp_path / "engine"
+    _install(engine_dir, "vulkan", FAKE_SERVER)
+    _install(engine_dir, "cpu", FAKE_SERVER)
+    engine = LocalEngine(engine_dir, start_timeout=20)
+    try:
+        url = engine.ensure_running(model, gpu=True)
+        assert engine.uses_gpu()
+        client = LLMClient({"provider": "openai", "base_url": url + "/v1", "model": "local"})
+        assert client.chat("s", "x").startswith("ngl=999")
+        # Si el usuario desactiva la GPU, se reinicia con la versión de procesador.
+        engine.ensure_running(model, gpu=False)
+        assert engine.active_build == "cpu"
+    finally:
+        engine.stop()
+
+
+def test_idle_unload(tmp_path, model):
+    engine_dir = tmp_path / "engine"
+    _install(engine_dir, "cpu", FAKE_SERVER)
+    engine = LocalEngine(engine_dir, start_timeout=20)
+    try:
+        engine.ensure_running(model)
+        assert not engine.stop_if_idle(30)
+        engine.last_used = time.monotonic() - 31 * 60
+        assert engine.stop_if_idle(30)
+        assert not engine.is_running()
+    finally:
+        engine.stop()
+
+
+def test_errors(tmp_path, model):
+    with pytest.raises(EngineError, match="No se encontró el motor"):
+        LocalEngine(tmp_path / "nada").ensure_running(model)
+
+    engine_dir = tmp_path / "engine"
+    _install(engine_dir, "cpu", BROKEN_SERVER)
+    with pytest.raises(EngineError, match="código 3"):
+        LocalEngine(engine_dir, start_timeout=10).ensure_running(model)

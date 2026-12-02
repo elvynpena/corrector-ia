@@ -26,7 +26,8 @@ TIMEOUT_MESSAGE = (
 class LLMClient:
     def __init__(self, cfg: dict):
         self.provider = cfg.get("provider", "ollama")
-        self.base_url = str(cfg.get("base_url", "http://localhost:11434")).rstrip("/")
+        default_url = "http://localhost:11434" if self.provider == "ollama" else ""
+        self.base_url = str(cfg.get("base_url") or default_url).rstrip("/")
         self.model = cfg["model"]
         self.api_key = cfg.get("api_key") or ""
         self.temperature = float(cfg.get("temperature", 0.2))

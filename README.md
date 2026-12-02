@@ -25,23 +25,15 @@ Las opciones se pueden cambiar o ampliar en la configuración (ver abajo).
 
 ## Instalación
 
-### 1. Instala Ollama (la IA local)
+1. Descarga `CorrectorIA-Setup-x.y.z.exe` desde la sección **Releases** del repositorio
+   (o desde los *Artifacts* de la última ejecución en **Actions**) y ejecútalo.
+   No pide permisos de administrador.
+2. Al abrirse por primera vez aparece la ventana de **Ajustes**: pulsa **Descargar** en el modelo
+   *Recomendado*. Se descarga una sola vez (unos 2,5 GB) y queda listo.
 
-Descárgalo de <https://ollama.com/download> e instálalo. Queda funcionando en segundo plano
-(icono de la llama junto al reloj).
-
-### 2. Instala Corrector IA
-
-Descarga `CorrectorIA-Setup-x.y.z.exe` desde la sección **Releases** del repositorio
-(o desde los *Artifacts* de la última ejecución de **Actions**) y ejecútalo. No pide permisos de
-administrador.
-
-La primera vez, si el modelo de IA no está descargado, el programa te ofrece descargarlo
-(unos 3 GB para el modelo por defecto). También puedes hacerlo tú en una terminal:
-
-```bash
-ollama pull gemma3:4b
-```
+No hay que instalar nada más: el instalador ya incluye el **motor de IA**
+([llama.cpp](https://github.com/ggml-org/llama.cpp)), que usa la tarjeta gráfica si la hay
+(NVIDIA, AMD o Intel) y, si no, el procesador.
 
 > Windows SmartScreen puede avisar de que el instalador es de un "editor desconocido" porque no
 > está firmado digitalmente. Pulsa **Más información → Ejecutar de todas formas**.
@@ -51,54 +43,62 @@ ollama pull gemma3:4b
 - **Ctrl + clic derecho** sobre un texto seleccionado → menú de Corrector IA.
 - **Ctrl + Shift + Espacio** → el mismo menú, con el teclado.
 - Mientras la IA trabaja verás un aviso “⏳ Corrigiendo…” junto al cursor.
-- El icono junto al reloj tiene: **Pausar**, **Probar conexión con la IA**, **Abrir configuración**,
-  **Recargar configuración**, **Iniciar con Windows** y **Salir**.
+- Doble clic en el icono junto al reloj abre **Ajustes y modelos**. Su menú tiene además
+  **Pausar**, **Probar la IA**, **Iniciar con Windows** y **Salir**.
 
-## Configuración
+## Ajustes y modelos
 
-Menú del icono → **Abrir configuración** (archivo `%APPDATA%\CorrectorIA\config.json`).
-Después de guardar, usa **Recargar configuración**.
+Doble clic en el icono → **Ajustes**:
+
+- **Modelo de IA**: descarga, usa o borra modelos con un botón (la descarga se puede cancelar y
+  continúa donde se quedó). También puedes usar cualquier archivo `.gguf` propio.
+- **Cómo abrir el menú**: Ctrl o Shift + clic derecho, y el atajo de teclado.
+- **Usar la tarjeta gráfica** e **Iniciar con Windows**.
+
+| Modelo | Descarga | Comentario |
+|---|---|---|
+| Gemma 3 4B — Recomendado | 2,5 GB | Buen español y rápido. Va bien con 8 GB de RAM. |
+| Llama 3.2 3B — Ligero | 2,0 GB | Para equipos con poca memoria. |
+| Qwen 2.5 7B — Mejor calidad | 4,7 GB | Mejor con 16 GB de RAM o tarjeta gráfica. |
+| Gemma 3 12B — Máxima calidad | 7,3 GB | Necesita una tarjeta gráfica potente. |
+
+Los modelos se guardan en `%LOCALAPPDATA%\CorrectorIA\models`. Para no ocupar memoria, el modelo
+se descarga de la RAM tras 30 minutos sin usarlo y se vuelve a cargar solo (unos segundos) la
+siguiente vez.
+
+### Configuración avanzada
+
+**Ajustes → Configuración avanzada…** abre `%APPDATA%\CorrectorIA\config.json`. Ahí puedes cambiar
+las instrucciones de cada opción del menú o añadir opciones nuevas:
 
 ```jsonc
 {
-  "provider": "ollama",                 // "ollama" u "openai" (LM Studio, llama.cpp, Jan…)
-  "base_url": "http://localhost:11434", // con LM Studio: "http://localhost:1234/v1"
-  "model": "gemma3:4b",
-  "temperature": 0.2,
-  "timeout_seconds": 180,
-  "keep_alive": "30m",                  // tiempo que el modelo queda cargado en memoria
-  "mouse_modifier": "ctrl",             // "ctrl", "shift" u "off"
-  "hotkey": "<ctrl>+<shift>+<space>",   // "" para desactivarlo
-  "restore_clipboard": true,            // devuelve el portapapeles a como estaba
-  "max_chars": 12000,
+  "provider": "local",          // "local" (motor incluido), "ollama" u "openai" (LM Studio, etc.)
+  "model": "gemma3-4b",         // id del catálogo o ruta a un .gguf
+  "gpu": true,
+  "context_size": 8192,
+  "idle_unload_minutes": 30,    // 0 = no liberar nunca la memoria
+  "mouse_modifier": "ctrl",     // "ctrl", "shift" u "off"
+  "hotkey": "<ctrl>+<shift>+<space>",
+  "restore_clipboard": true,
   "actions": [
     {
       "id": "corregir",
       "label": "Corregir texto",
-      "mode": "replace",                // "replace" = reemplaza la selección; "window" = muestra ventana
+      "mode": "replace",        // "replace" = reemplaza la selección; "window" = muestra ventana
       "prompt": "Eres un corrector profesional. ..."
     }
   ]
 }
 ```
 
-Para añadir una opción nueva (por ejemplo, "Resumir"), agrega otro objeto a `actions` con su
-`id`, `label`, `mode` y las instrucciones en `prompt`.
-
-### ¿Qué modelo usar?
-
-| Modelo | Tamaño aprox. | Comentario |
-|---|---|---|
-| `gemma3:4b` (por defecto) | 3,3 GB | Buen español, funciona en la mayoría de equipos (8 GB RAM). |
-| `qwen2.5:7b` / `llama3.1:8b` | 4,5–5 GB | Mejor calidad; recomendable con 16 GB RAM o tarjeta gráfica. |
-| `gemma3:12b` | 8 GB | Muy buena calidad; requiere GPU con 10–12 GB o mucha paciencia. |
-
-Cámbialo en `"model"` y descárgalo con `ollama pull <modelo>`.
+Después de editar el archivo, pulsa **Guardar** en Ajustes (o reinicia el programa) para aplicar los cambios.
 
 ## Privacidad
 
-Todo se procesa en tu computadora: el texto se envía solo a Ollama en `localhost`.
-El programa guarda un registro técnico (sin tu texto) en `%APPDATA%\CorrectorIA\corrector-ia.log`.
+Todo se procesa en tu computadora: el texto se envía solo al motor de IA local (`127.0.0.1`).
+Lo único que se descarga de Internet son los modelos (desde Hugging Face), cuando tú lo pides.
+El programa guarda registros técnicos (sin tu texto) en `%APPDATA%\CorrectorIA\`.
 
 ## Limitaciones conocidas
 
@@ -127,8 +127,8 @@ python -m corrector_ia
 python -m pytest
 ```
 
-Crear el instalador (necesita [Inno Setup 6](https://jrsoftware.org/isinfo.php); el script lo
-instala con winget/choco si falta):
+Crear el instalador. El script descarga el motor (llama.cpp, versión fijada en `build.ps1`) y
+necesita [Inno Setup 6](https://jrsoftware.org/isinfo.php), que instala con winget/choco si falta:
 
 ```bash
 powershell -ExecutionPolicy Bypass -File build.ps1
@@ -138,7 +138,9 @@ El instalador queda en `dist\installer\`.
 
 ### Publicar una versión
 
-GitHub Actions compila el instalador en cada push a `main` (lo deja en *Artifacts*). Para publicar
+GitHub Actions compila el instalador en cada push (lo deja en *Artifacts*), comprueba que los
+enlaces de los modelos funcionan y hace una prueba real en Windows: descarga un modelo, arranca el
+motor y corrige una frase. Para publicar
 una versión en **Releases**, crea una etiqueta:
 
 ```bash
@@ -156,7 +158,10 @@ src/corrector_ia/
   app.py        flujo principal (atajo → copiar → menú → IA → pegar/ventana)
   hooks.py      Ctrl + clic derecho y atajo de teclado globales (pynput)
   winapi.py     portapapeles, Ctrl+C/Ctrl+V simulados, foco de ventanas
-  llm.py        cliente de Ollama / API compatible con OpenAI (solo biblioteca estándar)
+  engine.py     arranca y vigila el motor de IA incluido (llama-server)
+  models.py     catálogo y descarga de modelos
+  settings_ui.py ventana de Ajustes
+  llm.py        cliente HTTP para el motor (API compatible con OpenAI) u Ollama
   config.py     configuración y prompts por defecto
   textutil.py   limpieza de las respuestas del modelo
   ui.py         menú, aviso flotante y ventana de resultado (tkinter)
@@ -166,6 +171,6 @@ packaging/      launcher de PyInstaller e instalador de Inno Setup
 
 ## Licencia
 
-MIT. Usa [Ollama](https://ollama.com) (MIT), [pynput](https://github.com/moses-palmer/pynput) (LGPL-3.0),
+MIT. Incluye [llama.cpp](https://github.com/ggml-org/llama.cpp) (MIT). Usa [pynput](https://github.com/moses-palmer/pynput) (LGPL-3.0),
 [pystray](https://github.com/moses-palmer/pystray) (LGPL-3.0), [Pillow](https://python-pillow.org) (MIT-CMU)
 y [pyperclip](https://github.com/asweigart/pyperclip) (BSD).

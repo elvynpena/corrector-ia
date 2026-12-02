@@ -6,7 +6,7 @@ import logging
 
 import pystray
 
-from corrector_ia import APP_ID, APP_NAME, autostart
+from corrector_ia import APP_ID, APP_NAME, autostart, models
 from corrector_ia.icon import make_icon_image
 
 log = logging.getLogger(__name__)
@@ -17,18 +17,32 @@ class Tray:
         self.app = app
         item = pystray.MenuItem
         menu = pystray.Menu(
-            item(lambda _i: f"Modelo: {app.cfg['model']}", None, enabled=False),
+            item("Ajustes y modelos…", lambda: app.call_soon(app.open_settings), default=True),
+            item(lambda _i: self._model_text(), None, enabled=False),
             item(lambda _i: self._usage_text(), None, enabled=False),
             pystray.Menu.SEPARATOR,
             item("Pausar", lambda: app.call_soon(app.toggle_pause), checked=lambda _i: app.paused),
-            item("Probar conexión con la IA", lambda: app.call_soon(app.test_connection)),
-            item("Abrir configuración", lambda: app.call_soon(app.open_config)),
-            item("Recargar configuración", lambda: app.call_soon(app.reload_config)),
-            item("Iniciar con Windows", self._toggle_autostart, checked=lambda _i: autostart.is_enabled()),
+            item("Probar la IA", lambda: app.call_soon(app.test_connection)),
+            item("Iniciar con Windows", self._toggle_autostart, checked=lambda _i: self._autostart_on()),
             pystray.Menu.SEPARATOR,
             item("Salir", lambda: app.call_soon(app.quit)),
         )
         self.icon = pystray.Icon(APP_ID, make_icon_image(64), APP_NAME, menu)
+
+    def _model_text(self) -> str:
+        cfg = self.app.cfg
+        if cfg["provider"] != "local":
+            return f"Modelo: {cfg['model']} ({cfg['provider']})"
+        if models.resolve_model_file(cfg["model"]) is None:
+            return "Modelo: ninguno (abre Ajustes)"
+        return f"Modelo: {models.display_name(cfg['model'])}"
+
+    @staticmethod
+    def _autostart_on() -> bool:
+        try:
+            return autostart.is_enabled()
+        except OSError:
+            return False
 
     def _usage_text(self) -> str:
         parts = []
@@ -41,7 +55,7 @@ class Tray:
 
     def _toggle_autostart(self) -> None:
         try:
-            autostart.set_enabled(not autostart.is_enabled())
+            autostart.set_enabled(not self._autostart_on())
             self.refresh()
         except OSError as e:
             log.exception("No se pudo cambiar el inicio automático")

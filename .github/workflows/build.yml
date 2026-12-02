@@ -20,10 +20,14 @@ jobs:
           python-version: "3.12"
       - run: pip install pytest Pillow
       - run: python -m pytest -q
+      - name: Comprobar enlaces de los modelos
+        run: python tools/check_models.py
 
   windows-installer:
     needs: test
     runs-on: windows-latest
+    env:
+      GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -37,7 +41,12 @@ jobs:
           else { $v = (Select-String -Path "src\corrector_ia\__init__.py" -Pattern '__version__ = "(.+)"').Matches[0].Groups[1].Value + "-dev.$env:GITHUB_RUN_NUMBER" }
           "VERSION=$v" >> $env:GITHUB_ENV
 
-      - name: Compilar exe e instalador
+      - uses: actions/cache@v4
+        with:
+          path: build/downloads
+          key: llama-cpp-${{ hashFiles('build.ps1') }}
+
+      - name: Compilar exe, motor e instalador
         shell: pwsh
         run: ./build.ps1 -Version $env:VERSION
 
@@ -45,6 +54,15 @@ jobs:
         with:
           name: CorrectorIA-Setup-${{ env.VERSION }}
           path: dist/installer/*.exe
+
+      - uses: actions/cache@v4
+        with:
+          path: build/models
+          key: e2e-model-${{ hashFiles('src/corrector_ia/models.py') }}
+
+      - name: Prueba real (descargar modelo y corregir una frase)
+        shell: pwsh
+        run: python tools/e2e_windows.py llama3.2-3b
 
       - name: Publicar release
         if: github.ref_type == 'tag'

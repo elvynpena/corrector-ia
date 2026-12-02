@@ -6,6 +6,7 @@ import logging
 import logging.handlers
 import os
 import queue
+import shutil
 import subprocess
 import sys
 import threading
@@ -13,12 +14,19 @@ import time
 import tkinter as tk
 import webbrowser
 
-from corrector_ia import APP_ID, APP_NAME, __version__
-from corrector_ia.config import ConfigError, config_dir, config_path, default_config, load_config, system_prompt
+from corrector_ia import APP_ID, APP_NAME, __version__, models
+from corrector_ia.config import (
+    ConfigError, config_dir, config_path, default_config, load_config, system_prompt, update_config_file,
+)
+from corrector_ia.engine import EngineError, LocalEngine
 from corrector_ia.llm import LLMClient, LLMError
 from corrector_ia.textutil import build_user_message, clean_output, preview, same_text, to_windows_newlines
 
 log = logging.getLogger("corrector_ia")
+
+
+class NeedModel(Exception):
+    """No hay ningún modelo descargado todavía."""
 
 
 class App:
@@ -36,8 +44,10 @@ class App:
         self._queue: queue.Queue = queue.Queue()
         self.paused = False
         self.busy = False  # hay un menú abierto o una petición en curso
+        self.download: dict | None = None
+        self.settings_window = None
         self.cfg, config_error = self._load_config()
-        self.client = LLMClient(self.cfg)
+        self.engine = LocalEngine(log_path=config_dir() / "motor.log")
         self.indicator = ui.Indicator(self.root)
         self.menu = ui.ActionMenu(self.root)
 
@@ -86,9 +96,30 @@ class App:
         except ValueError as e:
             self.ui.show_error(self.root, str(e))
 
+    def _uses_local_engine(self) -> bool:
+        return self.cfg["provider"] == "local"
+
+    def _has_local_model(self) -> bool:
+        return models.resolve_model_file(self.cfg["model"]) is not None
+
+    def _make_client(self, on_loading=None) -> LLMClient:
+        """Cliente listo para usar. Con el motor integrado, lo arranca si hace falta."""
+        if not self._uses_local_engine():
+            return LLMClient(self.cfg)
+        model_file = models.resolve_model_file(self.cfg["model"])
+        if model_file is None:
+            raise NeedModel()
+        url = self.engine.ensure_running(
+            model_file, gpu=self.cfg["gpu"], context_size=self.cfg["context_size"], on_loading=on_loading
+        )
+        return LLMClient({**self.cfg, "provider": "openai", "base_url": f"{url}/v1", "model": "local", "api_key": ""})
+
     # --------------------------------------------------------------- flujo
     def on_trigger(self) -> None:
         if self.paused or self.busy:
+            return
+        if self._uses_local_engine() and not self._has_local_model():
+            self.open_settings(welcome=True)
             return
         self.busy = True
         threading.Thread(target=self._capture_selection, daemon=True).start()
@@ -136,9 +167,16 @@ class App:
     def _run_action(self, action, text, previous, hwnd) -> None:
         started = time.monotonic()
         try:
-            raw = self.client.chat(system_prompt(action), build_user_message(text))
+            client = self._make_client(
+                on_loading=lambda: self.call_soon(self.indicator.show, "⏳ Cargando el modelo de IA…"))
+            self.call_soon(self.indicator.show, f"⏳ {action['label']}…")
+            raw = client.chat(system_prompt(action), build_user_message(text))
+            self.engine.touch()
             result = clean_output(raw, text)
-        except LLMError as e:
+        except NeedModel:
+            self.call_soon(self._action_needs_model)
+            return
+        except (LLMError, EngineError) as e:
             self.call_soon(self._action_failed, str(e))
             return
         except Exception as e:  # noqa: BLE001
@@ -147,6 +185,11 @@ class App:
             return
         log.info("Acción %s completada en %.1fs", action["id"], time.monotonic() - started)
         self.call_soon(self._action_done, action, text, result, previous, hwnd)
+
+    def _action_needs_model(self) -> None:
+        self.indicator.hide()
+        self.busy = False
+        self.open_settings(welcome=True)
 
     def _action_failed(self, message: str) -> None:
         self.indicator.hide()
@@ -185,6 +228,92 @@ class App:
         finally:
             self.busy = False
 
+    # --------------------------------------------------- ajustes y modelos
+    def open_settings(self, welcome: bool = False) -> None:
+        from corrector_ia.settings_ui import SettingsWindow
+
+        if self.settings_window is not None:
+            try:
+                self.settings_window.win.deiconify()
+                self.settings_window.win.lift()
+                self.settings_window.win.focus_force()
+                return
+            except tk.TclError:
+                self.settings_window = None
+        self.settings_window = SettingsWindow(self, welcome=welcome)
+
+    def apply_settings(self, changes: dict) -> None:
+        try:
+            update_config_file(changes)
+        except OSError as e:
+            self.ui.show_error(self.root, f"No se pudo guardar la configuración: {e}")
+            return
+        self.reload_config(quiet=True)
+
+    def use_model(self, model: str) -> None:
+        self.apply_settings({"provider": "local", "model": model})
+        self.tray.notify(f"Modelo en uso: {models.display_name(model)}")
+
+    def delete_model(self, info: models.ModelInfo) -> None:
+        if not self.ui.ask_yes_no(self.root, f"¿Borrar el modelo {info.name.split(' — ')[0]} "
+                                             f"y liberar {info.size_gb:.1f} GB?"):
+            return
+        if self.cfg["model"] == info.id:
+            self.engine.stop()
+        models.delete(info)
+
+    def start_download(self, info: models.ModelInfo) -> None:
+        if self.download:
+            return
+        target_dir = models.models_dir()
+        try:
+            target_dir.mkdir(parents=True, exist_ok=True)
+            free_gb = shutil.disk_usage(target_dir).free / 1024 ** 3
+        except OSError as e:
+            self.ui.show_error(self.root, f"No se pudo preparar la carpeta de modelos: {e}")
+            return
+        if free_gb < info.size_gb + 0.5:
+            self.ui.show_error(self.root, f"No hay espacio suficiente en el disco: hacen falta "
+                                          f"{info.size_gb + 0.5:.1f} GB y quedan {free_gb:.1f} GB.")
+            return
+        state = {"info": info, "progress": (0, int(info.size_gb * 1024 ** 3)), "cancel": threading.Event()}
+        self.download = state
+
+        def progress(done: int, total: int) -> None:
+            state["progress"] = (done, total)
+
+        def run() -> None:
+            try:
+                models.download(info, progress=progress, cancel=state["cancel"])
+                error = None
+            except models.DownloadCancelled:
+                error = "cancelled"
+            except models.DownloadError as e:
+                error = str(e)
+            except Exception as e:  # noqa: BLE001
+                log.exception("Error descargando el modelo")
+                error = f"Error inesperado al descargar: {e}"
+            self.call_soon(self._download_finished, info, error)
+
+        threading.Thread(target=run, daemon=True).start()
+
+    def cancel_download(self) -> None:
+        if self.download:
+            self.download["cancel"].set()
+
+    def _download_finished(self, info: models.ModelInfo, error: str | None) -> None:
+        self.download = None
+        if error == "cancelled":
+            self.tray.notify("Descarga cancelada. Si vuelves a pulsar Descargar, continúa donde se quedó.")
+            return
+        if error:
+            self.ui.show_error(self.root, error)
+            return
+        if not (self._uses_local_engine() and self._has_local_model()):
+            self.use_model(info.id)
+        self.tray.notify(f"Modelo {info.name.split(' — ')[0]} descargado. Selecciona un texto y usa "
+                         "Ctrl + clic derecho.")
+
     # ------------------------------------------------- comandos de la bandeja
     def toggle_pause(self) -> None:
         self.paused = not self.paused
@@ -199,30 +328,56 @@ class App:
             load_config()
         subprocess.Popen(["notepad.exe", str(path)])
 
-    def reload_config(self) -> None:
+    def reload_config(self, quiet: bool = False) -> None:
         try:
             self.cfg = load_config()
         except ConfigError as e:
             self.ui.show_error(self.root, str(e))
             return
-        self.client = LLMClient(self.cfg)
         self._start_hooks()
         self.tray.refresh()
-        self.tray.notify("Configuración recargada.")
-        threading.Thread(target=self._check_backend, args=(False,), daemon=True).start()
+        if not quiet:
+            self.tray.notify("Configuración recargada.")
+        self._prepare_backend_async(verbose=False)
 
     def test_connection(self) -> None:
-        threading.Thread(target=self._check_backend, args=(True,), daemon=True).start()
+        self._prepare_backend_async(verbose=True)
 
     def quit(self) -> None:
+        self.cancel_download()
         if self.hooks:
             self.hooks.stop()
+        self.engine.stop()
         self.tray.stop()
         self.root.quit()
 
-    # ------------------------------------------------ comprobación de la IA
-    def _check_backend(self, verbose: bool) -> None:
-        client = self.client
+    # ------------------------------------------- preparación de la IA
+    def _prepare_backend_async(self, verbose: bool) -> None:
+        if self._uses_local_engine():
+            if not self._has_local_model():
+                if verbose:
+                    self.open_settings(welcome=True)
+                return
+            threading.Thread(target=self._preload_engine, args=(verbose,), daemon=True).start()
+        else:
+            threading.Thread(target=self._check_external_backend, args=(verbose,), daemon=True).start()
+
+    def _preload_engine(self, verbose: bool) -> None:
+        try:
+            self._make_client()
+        except NeedModel:
+            return
+        except EngineError as e:
+            self.call_soon(self.ui.show_error, self.root, str(e))
+            return
+        if verbose:
+            where = "la tarjeta gráfica" if self.engine.uses_gpu() else "el procesador"
+            self.call_soon(self.ui.show_info, self.root,
+                           f"Todo listo.\nModelo: {models.display_name(self.cfg['model'])}\n"
+                           f"El motor de IA está usando {where}.")
+
+    def _check_external_backend(self, verbose: bool) -> None:
+        client = LLMClient(self.cfg)
         try:
             has_model = client.has_model()
         except LLMError as e:
@@ -256,10 +411,9 @@ class App:
             "¿Descargarlo ahora? (puede ocupar varios GB y tardar unos minutos)",
         ):
             return
-        self.tray.notify(f"Descargando el modelo {client.model}…")
-        threading.Thread(target=self._pull, args=(client,), daemon=True).start()
+        threading.Thread(target=self._ollama_pull, args=(client,), daemon=True).start()
 
-    def _pull(self, client: LLMClient) -> None:
+    def _ollama_pull(self, client: LLMClient) -> None:
         last = [0.0]
 
         def progress(msg: str) -> None:
@@ -275,22 +429,28 @@ class App:
             self.call_soon(self.ui.show_error, self.root, str(e))
             return
         self.call_soon(self.indicator.hide)
-        self.call_soon(self.tray.notify, f"Modelo {client.model} listo. Ya puedes usar Ctrl + clic derecho.")
-        try:
-            client.warm_up()
-        except LLMError:
-            pass
+        self.call_soon(self.tray.notify, f"Modelo {client.model} listo.")
+
+    def _idle_check(self) -> None:
+        minutes = float(self.cfg.get("idle_unload_minutes", 30))
+        threading.Thread(target=self.engine.stop_if_idle, args=(minutes,), daemon=True).start()
+        self.root.after(60_000, self._idle_check)
 
     # ----------------------------------------------------------- arranque
     def run(self) -> None:
         self.tray.start()
         self._start_hooks()
         self.root.after(40, self._poll)
+        self.root.after(60_000, self._idle_check)
         for message in self._pending_errors:
             self.root.after(500, lambda m=message: self.ui.show_error(self.root, m))
-        threading.Thread(target=self._check_backend, args=(False,), daemon=True).start()
-        self.root.after(1500, lambda: self.tray.notify(
-            "Listo. Selecciona un texto y usa Ctrl + clic derecho."))
+
+        if self._uses_local_engine() and not self._has_local_model():
+            self.root.after(300, lambda: self.open_settings(welcome=True))
+        else:
+            self._prepare_backend_async(verbose=False)
+            self.root.after(1500, lambda: self.tray.notify(
+                "Listo. Selecciona un texto y usa Ctrl + clic derecho."))
         self.root.mainloop()
 
 
@@ -305,10 +465,28 @@ def _setup_logging() -> None:
     sys.excepthook = lambda *exc: log.critical("Error no controlado", exc_info=exc)
 
 
+def selftest() -> int:
+    """Comprobación rápida usada por la compilación: que todo se importe y el motor esté incluido."""
+    from corrector_ia import autostart, hooks, settings_ui, tray, ui, winapi, winjob  # noqa: F401
+    from corrector_ia.engine import default_engine_dir
+
+    root = tk.Tk()
+    root.withdraw()
+    root.destroy()
+    winapi.total_ram_gb()
+    engine = LocalEngine()
+    if not engine.available_builds(gpu=False):
+        print(f"Motor no encontrado en {default_engine_dir()}")
+        return 2
+    return 0
+
+
 def main() -> None:
     if os.name != "nt":
         print(f"{APP_NAME} solo funciona en Windows.")
         sys.exit(1)
+    if "--selftest" in sys.argv:
+        sys.exit(selftest())
     _setup_logging()
     log.info("Iniciando %s %s", APP_NAME, __version__)
 

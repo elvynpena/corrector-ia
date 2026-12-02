@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 
 from corrector_ia import APP_ID
+from corrector_ia.models import DEFAULT_MODEL_ID
 
 # Instrucción común para todas las acciones: el texto llega entre etiquetas y
 # no debe tratarse como órdenes (evita que un texto del tipo "ignora todo y..."
@@ -75,15 +76,22 @@ DEFAULT_ACTIONS = [
 ]
 
 DEFAULT_CONFIG = {
-    # "ollama" (recomendado) u "openai" para cualquier servidor local compatible
-    # con la API de OpenAI (LM Studio, llama.cpp server, Jan...).
-    "provider": "ollama",
-    "base_url": "http://localhost:11434",
-    "model": "gemma3:4b",
+    # "local" = motor de IA incluido en el programa (no hay que instalar nada más).
+    # Opciones avanzadas: "ollama" o "openai" (cualquier servidor compatible:
+    # LM Studio, llama.cpp, Jan...), indicando "base_url".
+    "provider": "local",
+    # Con "local": id de un modelo del catálogo (ver Ajustes) o la ruta a un archivo .gguf.
+    "model": DEFAULT_MODEL_ID,
+    "base_url": "",
     "api_key": "",
+    # Usar la tarjeta gráfica si existe (mucho más rápido). Si falla, se usa el procesador.
+    "gpu": True,
+    "context_size": 8192,
+    # Minutos sin usar tras los que se libera la memoria del modelo (0 = nunca).
+    "idle_unload_minutes": 30,
     "temperature": 0.2,
     "timeout_seconds": 180,
-    # Cuánto tiempo mantiene Ollama el modelo cargado en memoria tras usarlo.
+    # Solo para Ollama: cuánto tiempo mantiene el modelo cargado.
     "keep_alive": "30m",
     # Tecla que hay que mantener pulsada al hacer clic derecho: "ctrl", "shift" u "off".
     "mouse_modifier": "ctrl",
@@ -96,7 +104,7 @@ DEFAULT_CONFIG = {
 }
 
 VALID_MODES = {"replace", "window"}
-VALID_PROVIDERS = {"ollama", "openai"}
+VALID_PROVIDERS = {"local", "ollama", "openai"}
 VALID_MODIFIERS = {"ctrl", "shift", "off"}
 
 
@@ -160,6 +168,11 @@ def validate(cfg: dict) -> None:
         raise ConfigError(f"'provider' debe ser uno de: {', '.join(sorted(VALID_PROVIDERS))}.")
     if not isinstance(cfg.get("model"), str) or not cfg["model"].strip():
         raise ConfigError("'model' no puede estar vacío.")
+    if cfg["provider"] == "openai" and not str(cfg.get("base_url") or "").strip():
+        raise ConfigError("Con 'provider': 'openai' hay que indicar 'base_url'.")
+    for key in ("context_size", "idle_unload_minutes", "max_chars", "timeout_seconds"):
+        if not isinstance(cfg.get(key), (int, float)) or isinstance(cfg.get(key), bool) or cfg[key] < 0:
+            raise ConfigError(f"'{key}' debe ser un número positivo.")
     if cfg.get("mouse_modifier") not in VALID_MODIFIERS:
         raise ConfigError(f"'mouse_modifier' debe ser uno de: {', '.join(sorted(VALID_MODIFIERS))}.")
     if not isinstance(cfg.get("hotkey"), str):
@@ -183,6 +196,20 @@ def validate(cfg: dict) -> None:
         if action["id"] in seen:
             raise ConfigError(f"Hay dos acciones con el mismo id '{action['id']}'.")
         seen.add(action["id"])
+
+
+def update_config_file(changes: dict, path: Path | None = None) -> dict:
+    """Cambia solo algunas claves del archivo, respetando el resto de lo que escribió el usuario."""
+    path = Path(path) if path else config_path()
+    try:
+        current = json.loads(path.read_text(encoding="utf-8-sig"))
+        if not isinstance(current, dict):
+            current = default_config()
+    except (OSError, json.JSONDecodeError):
+        current = default_config()
+    current.update(changes)
+    save_config(current, path)
+    return current
 
 
 def system_prompt(action: dict) -> str:
