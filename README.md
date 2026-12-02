@@ -9,11 +9,15 @@ Corrige y redacta **el texto que seleccionas en cualquier programa de Windows** 
 
 | Opción | Qué hace |
 |---|---|
-| **Corregir texto** | Corrige ortografía, gramática, acentos y puntuación, y **reemplaza** la selección. |
-| **Mejorar redacción** | Lo deja más claro y profesional, y reemplaza la selección. |
-| **Redactar email** | Convierte tus notas en un correo completo (asunto, saludo, cuerpo, despedida). Se abre en una ventana para revisarlo, copiarlo o pegarlo. |
+| **Corregir texto** | Corrige ortografía, gramática, acentos y puntuación. |
+| **Mejorar redacción** | Lo deja más claro y profesional. |
+| **Redactar email** | Convierte tus notas en un correo completo (asunto, saludo, cuerpo, despedida). |
 | **Responder este email** | Selecciona un correo recibido y te propone una respuesta. |
 | **Traducir al inglés** | Traducción natural, en ventana aparte. |
+
+El resultado aparece en una ventana **mientras la IA lo escribe**. Puedes editarlo y pulsar
+**Reemplazar** (o Ctrl+Enter) para ponerlo en lugar del texto seleccionado, **Copiar**, o
+**↻ Volver a generar** para pedir otra versión. Abajo se ve la velocidad de la respuesta.
 
 Las opciones se pueden cambiar o ampliar en la configuración (ver abajo).
 
@@ -42,7 +46,10 @@ No hay que instalar nada más: el instalador ya incluye el **motor de IA**
 
 - **Ctrl + clic derecho** sobre un texto seleccionado → menú de Corrector IA.
 - **Ctrl + Shift + Espacio** → el mismo menú, con el teclado.
-- Mientras la IA trabaja verás un aviso “⏳ Corrigiendo…” junto al cursor.
+- **Chat de prueba** (menú del icono o botón en Ajustes): chatea con cualquiera de los modelos
+  descargados y compara su velocidad. Cada respuesta muestra cuánto tardó la primera palabra y los
+  **tokens por segundo**; arriba se ve si el modelo corre en la **tarjeta gráfica** (y cuál) o en el
+  **procesador**, y cuánto tardó en cargar. Puedes activar/desactivar la tarjeta gráfica para comparar.
 - Doble clic en el icono junto al reloj abre **Ajustes y modelos**. Su menú tiene además
   **Pausar**, **Probar la IA**, **Iniciar con Windows** y **Salir**.
 
@@ -81,6 +88,7 @@ las instrucciones de cada opción del menú o añadir opciones nuevas:
   "mouse_modifier": "ctrl",     // "ctrl", "shift" u "off"
   "hotkey": "<ctrl>+<shift>+<space>",
   "restore_clipboard": true,
+  "review_before_replace": true, // false = "Corregir" reemplaza directamente, sin ventana
   "actions": [
     {
       "id": "corregir",
@@ -93,6 +101,17 @@ las instrucciones de cada opción del menú o añadir opciones nuevas:
 ```
 
 Después de editar el archivo, pulsa **Guardar** en Ajustes (o reinicia el programa) para aplicar los cambios.
+
+### Si va lento
+
+Abre el **Chat de prueba**, escribe algo y mira la línea gris bajo la respuesta:
+
+- **Más de 20 tokens/s**: va bien; si aun así notas espera, suele ser la primera carga del modelo
+  (se ve en "cargó en X s"; solo pasa al abrir el programa o tras 30 min sin usarlo).
+- **Menos de 8 tokens/s** y dice **procesador**: no está usando la tarjeta gráfica. Prueba un modelo
+  más pequeño (Llama 3.2 3B) o revisa los controladores de la tarjeta gráfica.
+- Dice **tarjeta gráfica** pero va lento: puede ser una gráfica integrada; desmarca "Tarjeta
+  gráfica" en el chat y compara con el procesador.
 
 ## Privacidad
 
@@ -161,6 +180,7 @@ src/corrector_ia/
   engine.py     arranca y vigila el motor de IA incluido (llama-server)
   models.py     catálogo y descarga de modelos
   settings_ui.py ventana de Ajustes
+  chat_ui.py    chat de prueba con medición de velocidad
   llm.py        cliente HTTP para el motor (API compatible con OpenAI) u Ollama
   config.py     configuración y prompts por defecto
   textutil.py   limpieza de las respuestas del modelo

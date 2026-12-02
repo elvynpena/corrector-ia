@@ -97,6 +97,9 @@ DEFAULT_CONFIG = {
     "mouse_modifier": "ctrl",
     # Atajo de teclado que abre el mismo menú (sintaxis de pynput). "" para desactivarlo.
     "hotkey": "<ctrl>+<shift>+<space>",
+    # Mostrar el resultado en una ventana editable con botón "Reemplazar" antes de insertarlo.
+    # Con false, las acciones con "mode": "replace" reemplazan directamente.
+    "review_before_replace": True,
     # Devuelve el portapapeles a su contenido anterior después de usarlo.
     "restore_clipboard": True,
     "max_chars": 12000,

@@ -112,3 +112,64 @@ def test_pull_error(server):
     s = server({("POST", "/api/pull"): (200, json.dumps({"error": "file does not exist"}).encode())})
     with pytest.raises(LLMError, match="file does not exist"):
         LLMClient({"base_url": s.url, "model": "nope"}).pull_model()
+
+
+def _sse(*objs):
+    lines = [b"data: " + json.dumps(o).encode() + b"\n\n" for o in objs]
+    return b"".join(lines) + b"data: [DONE]\n\n"
+
+
+def test_stream_chat_openai_with_llama_server_timings(server):
+    body = _sse(
+        {"choices": [{"delta": {"role": "assistant"}}]},
+        {"choices": [{"delta": {"content": "Hola"}}]},
+        {"choices": [{"delta": {"content": ", mundo."}}]},
+        {"choices": [{"delta": {}, "finish_reason": "stop"}],
+         "timings": {"predicted_n": 4, "predicted_per_second": 31.5, "prompt_n": 40, "prompt_per_second": 400.0}},
+    )
+    s = server({("POST", "/v1/chat/completions"): (200, body)})
+    client = LLMClient({"provider": "openai", "base_url": s.url + "/v1", "model": "local"})
+    seen = []
+    result = client.stream_chat([{"role": "user", "content": "hola"}], on_token=seen.append)
+    assert seen == ["Hola", ", mundo."]
+    assert result.text == "Hola, mundo." and not result.cancelled
+    assert result.stats.tokens == 4 and result.stats.tokens_per_second == 31.5
+    assert "31,5 tokens/s" in result.stats.summary()
+    assert s.requests[0][2]["stream"] is True
+
+
+def test_stream_chat_ollama(server):
+    body = b"\n".join(json.dumps(o).encode() for o in [
+        {"message": {"content": "Buenos "}, "done": False},
+        {"message": {"content": "días"}, "done": False},
+        {"message": {"content": ""}, "done": True, "eval_count": 20, "eval_duration": 1_000_000_000,
+         "prompt_eval_count": 10, "prompt_eval_duration": 100_000_000},
+    ])
+    s = server({("POST", "/api/chat"): (200, body)})
+    result = LLMClient({"base_url": s.url, "model": "m"}).stream_chat([{"role": "user", "content": "x"}])
+    assert result.text == "Buenos días"
+    assert result.stats.tokens == 20 and result.stats.tokens_per_second == 20.0
+    assert result.stats.prompt_per_second == 100.0
+
+
+def test_stream_chat_cancel(server):
+    body = _sse(*[{"choices": [{"delta": {"content": f"t{i} "}}]} for i in range(50)])
+    s = server({("POST", "/v1/chat/completions"): (200, body)})
+    client = LLMClient({"provider": "openai", "base_url": s.url + "/v1", "model": "local"})
+    cancel = threading.Event()
+    seen = []
+
+    def on_token(t):
+        seen.append(t)
+        if len(seen) == 3:
+            cancel.set()
+
+    result = client.stream_chat([{"role": "user", "content": "x"}], on_token=on_token, cancel=cancel)
+    assert result.cancelled and len(seen) == 3
+
+
+def test_stream_chat_error_in_stream(server):
+    s = server({("POST", "/v1/chat/completions"): (200, _sse({"error": {"message": "context too long"}}))})
+    client = LLMClient({"provider": "openai", "base_url": s.url + "/v1", "model": "local"})
+    with pytest.raises(LLMError, match="context too long"):
+        client.stream_chat([{"role": "user", "content": "x"}])

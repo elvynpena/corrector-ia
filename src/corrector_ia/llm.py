@@ -8,8 +8,11 @@ from __future__ import annotations
 
 import json
 import socket
+import threading
+import time
 import urllib.error
 import urllib.request
+from dataclasses import dataclass
 from typing import Callable
 
 
@@ -21,6 +24,40 @@ TIMEOUT_MESSAGE = (
     "El modelo tardó demasiado en responder. "
     "Prueba con un texto más corto o aumenta 'timeout_seconds' en la configuración."
 )
+
+
+@dataclass
+class ChatStats:
+    """Medidas de velocidad de una respuesta."""
+
+    total_seconds: float
+    first_token_seconds: float | None
+    tokens: int
+    tokens_per_second: float | None
+    prompt_tokens: int | None = None
+    prompt_per_second: float | None = None
+
+    def summary(self) -> str:
+        parts = []
+        if self.first_token_seconds is not None:
+            parts.append(f"1ª palabra en {_num(self.first_token_seconds)} s")
+        parts.append(f"{self.tokens} tokens en {_num(self.total_seconds)} s")
+        if self.tokens_per_second:
+            parts.append(f"{_num(self.tokens_per_second)} tokens/s")
+        if self.prompt_tokens and self.prompt_per_second:
+            parts.append(f"lectura {self.prompt_tokens} tokens a {_num(self.prompt_per_second, 0)} tokens/s")
+        return " · ".join(parts)
+
+
+def _num(value: float, decimals: int = 1) -> str:
+    return f"{value:.{decimals}f}".replace(".", ",")
+
+
+@dataclass
+class ChatResult:
+    text: str
+    stats: ChatStats
+    cancelled: bool = False
 
 
 class LLMClient:
@@ -114,6 +151,102 @@ class LLMClient:
         if not isinstance(content, str) or not content.strip():
             raise LLMError("El modelo devolvió una respuesta vacía.")
         return content
+
+    def stream_chat(self, messages: list[dict], on_token: Callable[[str], None] | None = None,
+                    cancel: threading.Event | None = None) -> ChatResult:
+        """Pide una respuesta recibiéndola palabra por palabra (on_token) y mide la velocidad."""
+        started = time.monotonic()
+        first: float | None = None
+        parts: list[str] = []
+        server_stats: dict = {}
+        cancelled = False
+
+        if self.provider == "ollama":
+            path = "/api/chat"
+            payload = {"model": self.model, "messages": messages, "stream": True,
+                       "keep_alive": self.keep_alive, "options": {"temperature": self.temperature}}
+        else:
+            path = "/chat/completions"
+            payload = {"model": self.model, "messages": messages, "temperature": self.temperature,
+                       "stream": True, "stream_options": {"include_usage": True}}
+
+        try:
+            with self._request("POST", path, payload) as resp:
+                for raw in resp:
+                    if cancel is not None and cancel.is_set():
+                        cancelled = True
+                        break
+                    piece = self._parse_stream_line(raw.decode("utf-8", "replace").strip(), server_stats)
+                    if piece is None:
+                        if server_stats.get("done"):
+                            break
+                        continue
+                    if first is None:
+                        first = time.monotonic() - started
+                    parts.append(piece)
+                    if on_token:
+                        on_token(piece)
+        except (socket.timeout, TimeoutError) as e:
+            raise LLMError(TIMEOUT_MESSAGE) from e
+
+        total = time.monotonic() - started
+        text = "".join(parts)
+        if not cancelled and not text.strip():
+            raise LLMError("El modelo devolvió una respuesta vacía.")
+        return ChatResult(text, self._build_stats(server_stats, total, first, len(parts)), cancelled)
+
+    @staticmethod
+    def _parse_stream_line(line: str, stats: dict) -> str | None:
+        """Devuelve el trozo de texto de una línea del stream (o None) y guarda las medidas."""
+        if not line:
+            return None
+        if line.startswith("data:"):  # formato OpenAI / llama-server (SSE)
+            data = line[5:].strip()
+            if data == "[DONE]":
+                stats["done"] = True
+                return None
+            try:
+                obj = json.loads(data)
+            except json.JSONDecodeError:
+                return None
+            if "error" in obj:
+                err = obj["error"]
+                raise LLMError(f"Error del modelo: {err.get('message', err) if isinstance(err, dict) else err}")
+            if isinstance(obj.get("timings"), dict):
+                stats["timings"] = obj["timings"]
+            if isinstance(obj.get("usage"), dict):
+                stats["usage"] = obj["usage"]
+            try:
+                return obj["choices"][0]["delta"].get("content") or None
+            except (KeyError, IndexError, TypeError, AttributeError):
+                return None
+        try:  # formato Ollama (una línea JSON por trozo)
+            obj = json.loads(line)
+        except json.JSONDecodeError:
+            return None
+        if "error" in obj:
+            raise LLMError(f"Error del modelo: {obj['error']}")
+        if obj.get("done"):
+            stats["done"] = True
+            stats["ollama"] = obj
+        return (obj.get("message") or {}).get("content") or None
+
+    @staticmethod
+    def _build_stats(server: dict, total: float, first: float | None, chunks: int) -> ChatStats:
+        timings, usage, ollama = server.get("timings"), server.get("usage"), server.get("ollama")
+        if timings:
+            return ChatStats(total, first, int(timings.get("predicted_n") or chunks),
+                             timings.get("predicted_per_second"),
+                             timings.get("prompt_n"), timings.get("prompt_per_second"))
+        if ollama and ollama.get("eval_count"):
+            n, ns = ollama["eval_count"], ollama.get("eval_duration") or 0
+            pn, pns = ollama.get("prompt_eval_count"), ollama.get("prompt_eval_duration") or 0
+            return ChatStats(total, first, n, n / (ns / 1e9) if ns else None,
+                             pn, pn / (pns / 1e9) if pn and pns else None)
+        tokens = int((usage or {}).get("completion_tokens") or chunks)
+        gen_time = total - (first or 0)
+        return ChatStats(total, first, tokens, tokens / gen_time if gen_time > 0 and tokens > 1 else None,
+                         (usage or {}).get("prompt_tokens"))
 
     def list_models(self) -> list[str]:
         if self.provider == "ollama":

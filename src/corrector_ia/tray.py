@@ -18,6 +18,7 @@ class Tray:
         item = pystray.MenuItem
         menu = pystray.Menu(
             item("Ajustes y modelos…", lambda: app.call_soon(app.open_settings), default=True),
+            item("Chat de prueba…", lambda: app.call_soon(app.open_chat)),
             item(lambda _i: self._model_text(), None, enabled=False),
             item(lambda _i: self._usage_text(), None, enabled=False),
             pystray.Menu.SEPARATOR,

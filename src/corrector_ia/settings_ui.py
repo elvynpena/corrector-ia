@@ -35,7 +35,8 @@ class SettingsWindow:
         self.app = app
         self.win = tk.Toplevel(app.root)
         self.win.title(f"{APP_NAME} — Ajustes")
-        self.win.geometry("760x680")
+        height = min(780, self.win.winfo_screenheight() - 80)
+        self.win.geometry(f"780x{height}")
         self.win.minsize(640, 560)
         self.win.protocol("WM_DELETE_WINDOW", self.close)
         try:
@@ -45,6 +46,14 @@ class SettingsWindow:
 
         outer = ttk.Frame(self.win, padding=14)
         outer.pack(fill="both", expand=True)
+
+        # Botones: se colocan primero para que nunca queden fuera de la ventana.
+        buttons = ttk.Frame(outer)
+        buttons.pack(fill="x", side="bottom", pady=(12, 0))
+        ttk.Button(buttons, text="Configuración avanzada…", command=app.open_config).pack(side="left")
+        ttk.Button(buttons, text="💬 Chat de prueba…", command=app.open_chat).pack(side="left", padx=6)
+        ttk.Button(buttons, text="Cerrar", command=self.close).pack(side="right")
+        ttk.Button(buttons, text="Guardar", command=self._save).pack(side="right", padx=6)
 
         if welcome:
             banner = tk.Label(
@@ -72,8 +81,8 @@ class SettingsWindow:
         bottom = self.models_bottom = ttk.Frame(box)
         bottom.pack(fill="x", pady=(8, 0))
         ttk.Button(bottom, text="Usar un archivo .gguf propio…", command=self._pick_file).pack(side="left")
-        self.storage_label = ttk.Label(bottom, foreground="#6b7280")
-        self.storage_label.pack(side="right")
+        self.storage_label = ttk.Label(box, foreground="#6b7280", font=("Segoe UI", 8))
+        self.storage_label.pack(anchor="w", pady=(4, 0))
 
         # ---------------------------------------------- Cómo se abre
         cfg = app.cfg
@@ -99,15 +108,9 @@ class SettingsWindow:
                         text="Usar la tarjeta gráfica si hay una (mucho más rápido)").pack(anchor="w")
         self.autostart = tk.BooleanVar(value=self._autostart_enabled())
         ttk.Checkbutton(box3, variable=self.autostart, text="Iniciar Corrector IA al encender Windows").pack(anchor="w")
-        self.engine_label = ttk.Label(box3, foreground="#6b7280")
+        self.engine_label = ttk.Label(box3, foreground="#6b7280", wraplength=700, justify="left")
         self.engine_label.pack(anchor="w", pady=(6, 0))
 
-        # ------------------------------------------------- Botones
-        buttons = ttk.Frame(outer)
-        buttons.pack(fill="x", side="bottom", pady=(12, 0))
-        ttk.Button(buttons, text="Configuración avanzada…", command=app.open_config).pack(side="left")
-        ttk.Button(buttons, text="Cerrar", command=self.close).pack(side="right")
-        ttk.Button(buttons, text="Guardar", command=self._save).pack(side="right", padx=6)
 
         self._rows_state = None
         self._refresh()
@@ -140,8 +143,9 @@ class SettingsWindow:
             row.columnconfigure(0, weight=1)
 
             ttk.Label(row, text=info.name, font=("Segoe UI", 10, "bold")).grid(row=0, column=0, sticky="w")
-            desc = f"{info.description}  ({info.size_gb:.1f} GB)"
-            ttk.Label(row, text=desc, foreground="#4b5563", wraplength=470).grid(row=1, column=0, sticky="w")
+            size = f"{info.size_gb:.1f}".replace(".", ",")
+            desc = f"{info.description}  ({size} GB)"
+            ttk.Label(row, text=desc, foreground="#4b5563", wraplength=520).grid(row=1, column=0, sticky="w")
             if self.ram_gb and self.ram_gb + 0.5 < info.min_ram_gb:
                 ttk.Label(row, foreground="#b45309",
                           text=f"Tu equipo tiene {self.ram_gb:.0f} GB de RAM; puede ir lento.").grid(
@@ -198,8 +202,7 @@ class SettingsWindow:
         self.storage_label["text"] = f"Los modelos se guardan en {models.models_dir()}"
         engine = self.app.engine
         if engine.is_running():
-            where = "la tarjeta gráfica" if engine.uses_gpu() else "el procesador"
-            self.engine_label["text"] = f"Motor de IA activo usando {where}."
+            self.engine_label["text"] = f"Motor de IA activo. {engine.describe()}."
         else:
             self.engine_label["text"] = "Motor de IA en reposo (se activa al usarlo)."
         self.win.after(400, self._refresh)

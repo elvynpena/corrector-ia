@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import socket
 import subprocess
 import sys
@@ -55,6 +56,10 @@ class LocalEngine:
         self.proc: subprocess.Popen | None = None
         self.port: int | None = None
         self.active_build: str | None = None
+        self.active_model: Path | None = None
+        self.last_load_seconds: float | None = None
+        self.device_name: str | None = None
+        self.gpu_layers: str | None = None
         self._params: tuple | None = None
         self._failed_builds: set[str] = set()
         self._lock = threading.RLock()
@@ -74,6 +79,24 @@ class LocalEngine:
 
     def uses_gpu(self) -> bool:
         return self.active_build in GPU_BUILDS
+
+    def short_label(self) -> str:
+        if not self.is_running():
+            return ""
+        return "tarjeta gráfica" if self.uses_gpu() else "procesador"
+
+    def describe(self) -> str:
+        """Texto para el usuario: dónde está corriendo el modelo."""
+        if not self.is_running():
+            return "Motor en reposo"
+        if self.uses_gpu():
+            where = f"tarjeta gráfica ({self.device_name})" if self.device_name else "tarjeta gráfica"
+            if self.gpu_layers:
+                where += f", {self.gpu_layers} capas en la GPU"
+        else:
+            where = "procesador (CPU)"
+        load = f" · cargó en {self.last_load_seconds:.1f} s".replace(".", ",") if self.last_load_seconds else ""
+        return f"Usando {where}{load}"
 
     def available_builds(self, gpu: bool) -> list[Path]:
         order = [*GPU_BUILDS, "cpu"] if gpu else ["cpu"]
@@ -139,6 +162,8 @@ class LocalEngine:
             "-ngl", "999" if gpu else "0",
         ]
         log.info("Arrancando motor: %s", " ".join(args))
+        log_offset = self.log_path.stat().st_size if self.log_path and self.log_path.exists() else 0
+        started = time.monotonic()
 
         log_file = open(self.log_path, "ab") if self.log_path else subprocess.DEVNULL  # noqa: SIM115
         flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
@@ -168,10 +193,31 @@ class LocalEngine:
                 self.proc = None
                 raise EngineError(f"se cerró al arrancar (código {code})")
             if self._healthy():
+                self.active_model = model_file
+                self.last_load_seconds = time.monotonic() - started
+                self._read_device_info(log_offset)
                 return
             time.sleep(0.3)
         self._stop_locked()
         raise EngineError("tardó demasiado en cargar el modelo")
+
+    def _read_device_info(self, offset: int) -> None:
+        """Lee en el registro del motor qué tarjeta gráfica usa y cuántas capas cargó en ella."""
+        self.device_name = self.gpu_layers = None
+        if not self.log_path or not self.log_path.exists():
+            return
+        try:
+            with open(self.log_path, "rb") as f:
+                f.seek(offset)
+                text = f.read(2_000_000).decode("utf-8", "replace")
+        except OSError:
+            return
+        m = re.search(r"ggml_vulkan: \d+ = (.+?)(?: \(|\s*\|\s*|$)", text, re.M)
+        if m:
+            self.device_name = m.group(1).strip()
+        m = re.search(r"offloaded (\d+)/(\d+) layers to GPU", text)
+        if m:
+            self.gpu_layers = f"{m.group(1)}/{m.group(2)}"
 
     def _healthy(self) -> bool:
         try:

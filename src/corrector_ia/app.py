@@ -46,6 +46,7 @@ class App:
         self.busy = False  # hay un menú abierto o una petición en curso
         self.download: dict | None = None
         self.settings_window = None
+        self.chat_window = None
         self.cfg, config_error = self._load_config()
         self.engine = LocalEngine(log_path=config_dir() / "motor.log")
         self.indicator = ui.Indicator(self.root)
@@ -102,15 +103,19 @@ class App:
     def _has_local_model(self) -> bool:
         return models.resolve_model_file(self.cfg["model"]) is not None
 
-    def _make_client(self, on_loading=None) -> LLMClient:
-        """Cliente listo para usar. Con el motor integrado, lo arranca si hace falta."""
-        if not self._uses_local_engine():
+    def make_client(self, on_loading=None, model: str | None = None, gpu: bool | None = None) -> LLMClient:
+        """Cliente listo para usar. Con el motor integrado, lo arranca si hace falta.
+
+        model/gpu permiten que el chat de prueba use otro modelo distinto al del menú.
+        """
+        if model is None and not self._uses_local_engine():
             return LLMClient(self.cfg)
-        model_file = models.resolve_model_file(self.cfg["model"])
+        model_file = models.resolve_model_file(model or self.cfg["model"])
         if model_file is None:
             raise NeedModel()
         url = self.engine.ensure_running(
-            model_file, gpu=self.cfg["gpu"], context_size=self.cfg["context_size"], on_loading=on_loading
+            model_file, gpu=self.cfg["gpu"] if gpu is None else gpu,
+            context_size=self.cfg["context_size"], on_loading=on_loading,
         )
         return LLMClient({**self.cfg, "provider": "openai", "base_url": f"{url}/v1", "model": "local", "api_key": ""})
 
@@ -161,13 +166,70 @@ class App:
             self.busy = False
             return
         action = chosen[0]
+        if self.cfg.get("review_before_replace", True) or action["mode"] == "window":
+            self.busy = False
+            self._open_review(action, text, previous, hwnd)
+            return
         self.indicator.show(f"⏳ {action['label']}…")
         threading.Thread(target=self._run_action, args=(action, text, previous, hwnd), daemon=True).start()
+
+    def _open_review(self, action, text, previous, hwnd) -> None:
+        """Ventana donde aparece la respuesta mientras se escribe; luego se edita y se Reemplaza."""
+        state = {"cancel": threading.Event()}
+
+        def start(temperature: float | None = None) -> None:
+            state["cancel"] = threading.Event()
+            threading.Thread(target=self._stream_action,
+                             args=(action, text, window, state["cancel"], temperature), daemon=True).start()
+
+        window = self.ui.ResultWindow(
+            self.root, action["label"], text,
+            on_replace=lambda t: self._start_paste(t, previous, hwnd),
+            on_copy=lambda t: self.winapi.set_clipboard(to_windows_newlines(t)),
+            on_regenerate=lambda: start(temperature=0.7),
+            on_close=lambda: state["cancel"].set(),
+        )
+        start()
+
+    def _stream_action(self, action, text, window, cancel, temperature=None) -> None:
+        call = self.call_soon
+        try:
+            client = self.make_client(on_loading=lambda: call(
+                window.set_status, "⏳ Cargando el modelo de IA en memoria… (solo tarda la primera vez)"))
+            if temperature is not None:
+                client.temperature = temperature
+            where = self.engine.short_label() if self._uses_local_engine() else ""
+            call(window.set_status, f"✍ Escribiendo{' con ' + where if where else ''}…")
+            messages = [{"role": "system", "content": system_prompt(action)},
+                        {"role": "user", "content": build_user_message(text)}]
+            result = client.stream_chat(messages, on_token=lambda t: call(window.append, t), cancel=cancel)
+            self.engine.touch()
+        except NeedModel:
+            call(window.close)
+            call(self.open_settings, True)
+            return
+        except (LLMError, EngineError) as e:
+            call(window.fail, str(e))
+            return
+        except Exception as e:  # noqa: BLE001
+            log.exception("Error inesperado")
+            call(window.fail, f"Error inesperado: {e}")
+            return
+        if result.cancelled:
+            return
+        final = clean_output(result.text, text)
+        stats = result.stats.summary()
+        if where:
+            stats += f" · {where}"
+        if action["mode"] == "replace" and same_text(final, text):
+            stats = "No se encontraron cambios · " + stats
+        log.info("Acción %s: %s", action["id"], stats)
+        call(window.finish, final, stats)
 
     def _run_action(self, action, text, previous, hwnd) -> None:
         started = time.monotonic()
         try:
-            client = self._make_client(
+            client = self.make_client(
                 on_loading=lambda: self.call_soon(self.indicator.show, "⏳ Cargando el modelo de IA…"))
             self.call_soon(self.indicator.show, f"⏳ {action['label']}…")
             raw = client.chat(system_prompt(action), build_user_message(text))
@@ -241,6 +303,19 @@ class App:
             except tk.TclError:
                 self.settings_window = None
         self.settings_window = SettingsWindow(self, welcome=welcome)
+
+    def open_chat(self) -> None:
+        from corrector_ia.chat_ui import ChatWindow
+
+        if self.chat_window is not None:
+            try:
+                self.chat_window.win.deiconify()
+                self.chat_window.win.lift()
+                self.chat_window.win.focus_force()
+                return
+            except tk.TclError:
+                self.chat_window = None
+        self.chat_window = ChatWindow(self)
 
     def apply_settings(self, changes: dict) -> None:
         try:
@@ -364,7 +439,7 @@ class App:
 
     def _preload_engine(self, verbose: bool) -> None:
         try:
-            self._make_client()
+            self.make_client()
         except NeedModel:
             return
         except EngineError as e:
@@ -467,7 +542,7 @@ def _setup_logging() -> None:
 
 def selftest() -> int:
     """Comprobación rápida usada por la compilación: que todo se importe y el motor esté incluido."""
-    from corrector_ia import autostart, hooks, settings_ui, tray, ui, winapi, winjob  # noqa: F401
+    from corrector_ia import autostart, chat_ui, hooks, settings_ui, tray, ui, winapi, winjob  # noqa: F401
     from corrector_ia.engine import default_engine_dir
 
     root = tk.Tk()
