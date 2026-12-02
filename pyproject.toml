@@ -1,6 +1,6 @@
 [project]
 name = "corrector-ia"
-version = "0.1.0"
+version = "0.2.0"
 description = "Corrige y redacta el texto seleccionado en Windows con una IA local (Ollama)."
 requires-python = ">=3.10"
 license = { text = "MIT" }
