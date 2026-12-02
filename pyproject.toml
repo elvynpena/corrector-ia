@@ -1,0 +1,19 @@
+[project]
+name = "corrector-ia"
+version = "0.1.0"
+description = "Corrige y redacta el texto seleccionado en Windows con una IA local (Ollama)."
+requires-python = ">=3.10"
+license = { text = "MIT" }
+dependencies = [
+    "pynput>=1.7.6",
+    "pystray>=0.19.5",
+    "Pillow>=10.1",
+    "pyperclip>=1.8.2",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8", "pyinstaller>=6.3"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]
