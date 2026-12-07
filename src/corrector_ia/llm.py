@@ -70,6 +70,8 @@ class LLMClient:
         self.temperature = float(cfg.get("temperature", 0.2))
         self.timeout = float(cfg.get("timeout_seconds", 180))
         self.keep_alive = cfg.get("keep_alive", "30m")
+        # Pide a los modelos que "piensan" (Qwen 3/3.5/4…) que respondan directamente.
+        self.disable_thinking = bool(cfg.get("disable_thinking", False))
         self._opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
     # ------------------------------------------------------------------ HTTP
@@ -138,12 +140,15 @@ class LLMClient:
             })
             content = (data.get("message") or {}).get("content")
         else:
-            data = self._json("POST", "/chat/completions", {
+            payload = {
                 "model": self.model,
                 "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
                 "temperature": self.temperature,
                 "stream": False,
-            })
+            }
+            if self.disable_thinking:
+                payload["chat_template_kwargs"] = {"enable_thinking": False}
+            data = self._json("POST", "/chat/completions", payload)
             try:
                 content = data["choices"][0]["message"]["content"]
             except (KeyError, IndexError, TypeError):
@@ -153,7 +158,8 @@ class LLMClient:
         return content
 
     def stream_chat(self, messages: list[dict], on_token: Callable[[str], None] | None = None,
-                    cancel: threading.Event | None = None) -> ChatResult:
+                    cancel: threading.Event | None = None,
+                    on_thinking: Callable[[], None] | None = None) -> ChatResult:
         """Pide una respuesta recibiéndola palabra por palabra (on_token) y mide la velocidad."""
         started = time.monotonic()
         first: float | None = None
@@ -169,6 +175,8 @@ class LLMClient:
             path = "/chat/completions"
             payload = {"model": self.model, "messages": messages, "temperature": self.temperature,
                        "stream": True, "stream_options": {"include_usage": True}}
+            if self.disable_thinking:
+                payload["chat_template_kwargs"] = {"enable_thinking": False}
 
         try:
             with self._request("POST", path, payload) as resp:
@@ -177,6 +185,9 @@ class LLMClient:
                         cancelled = True
                         break
                     piece = self._parse_stream_line(raw.decode("utf-8", "replace").strip(), server_stats)
+                    if server_stats.pop("thinking", False) and on_thinking and first is None:
+                        on_thinking()
+                        on_thinking = None
                     if piece is None:
                         if server_stats.get("done"):
                             break
@@ -217,7 +228,10 @@ class LLMClient:
             if isinstance(obj.get("usage"), dict):
                 stats["usage"] = obj["usage"]
             try:
-                return obj["choices"][0]["delta"].get("content") or None
+                delta = obj["choices"][0]["delta"]
+                if delta.get("reasoning_content"):
+                    stats["thinking"] = True
+                return delta.get("content") or None
             except (KeyError, IndexError, TypeError, AttributeError):
                 return None
         try:  # formato Ollama (una línea JSON por trozo)
@@ -229,7 +243,10 @@ class LLMClient:
         if obj.get("done"):
             stats["done"] = True
             stats["ollama"] = obj
-        return (obj.get("message") or {}).get("content") or None
+        message = obj.get("message") or {}
+        if message.get("thinking"):
+            stats["thinking"] = True
+        return message.get("content") or None
 
     @staticmethod
     def _build_stats(server: dict, total: float, first: float | None, chunks: int) -> ChatStats:

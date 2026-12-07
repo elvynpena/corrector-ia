@@ -7,7 +7,7 @@ import time
 
 import pytest
 
-from corrector_ia.engine import EXE_NAME, EngineError, LocalEngine
+from corrector_ia.engine import EXE_NAME, EngineError, GpuDevice, LocalEngine, parse_devices, pick_device
 from corrector_ia.llm import LLMClient
 
 pytestmark = pytest.mark.skipif(os.name == "nt", reason="el servidor falso es un script de Unix")
@@ -17,7 +17,13 @@ import json, sys
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 args = sys.argv[1:]
+if "--list-devices" in args:
+    print("Available devices:")
+    print("  Vulkan0: Intel(R) Iris(R) Xe Graphics (11800 MiB, 11000 MiB free)")
+    print("  Vulkan1: NVIDIA GeForce RTX 3050 Laptop GPU (4096 MiB, 3900 MiB free)")
+    sys.exit(0)
 port = int(args[args.index("--port") + 1])
+dev = args[args.index("--device") + 1] if "--device" in args else ""
 ngl = args[args.index("-ngl") + 1]
 model = args[args.index("-m") + 1]
 
@@ -35,7 +41,8 @@ class H(BaseHTTPRequestHandler):
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         text = body["messages"][-1]["content"]
-        self._send({{"choices": [{{"message": {{"content": f"ngl={{ngl}} model={{model}} " + text}}}}]}})
+        reply = f"ngl={{ngl}} model={{model}} " + (f"dev={{dev}} " if dev else "") + text
+        self._send({{"choices": [{{"message": {{"content": reply}}}}]}})
 
 HTTPServer(("127.0.0.1", port), H).serve_forever()
 """
@@ -135,3 +142,47 @@ def test_errors(tmp_path, model):
     _install(engine_dir, "cpu", BROKEN_SERVER)
     with pytest.raises(EngineError, match="código 3"):
         LocalEngine(engine_dir, start_timeout=10).ensure_running(model)
+
+
+LIST_OUTPUT = """
+load_backend: loaded Vulkan backend from ggml-vulkan.dll
+Available devices:
+  Vulkan0: Intel(R) Iris(R) Xe Graphics (11800 MiB, 11000 MiB free)
+  Vulkan1: NVIDIA GeForce RTX 3050 Laptop GPU (4096 MiB, 3900 MiB free)
+"""
+
+
+def test_parse_and_pick_prefers_dedicated_gpu():
+    devices = parse_devices(LIST_OUTPUT)
+    assert [d.id for d in devices] == ["Vulkan0", "Vulkan1"]
+    assert devices[0].integrated and not devices[1].integrated
+    # Aunque la Intel "tenga" más memoria (compartida), se elige la NVIDIA.
+    assert pick_device(devices).id == "Vulkan1"
+    assert pick_device(devices, "Intel(R) Iris(R) Xe Graphics").id == "Vulkan0"
+    assert pick_device(devices, "Vulkan0").id == "Vulkan0"
+    assert pick_device(devices, "tarjeta que ya no existe").id == "Vulkan1"
+    assert pick_device([]) is None
+
+
+def test_only_integrated_gpu_is_still_used():
+    only_intel = [GpuDevice("Vulkan0", "Intel(R) UHD Graphics 620", 8000)]
+    assert pick_device(only_intel).id == "Vulkan0"
+
+
+def test_engine_pins_dedicated_gpu(tmp_path, model):
+    engine_dir = tmp_path / "engine"
+    _install(engine_dir, "vulkan", FAKE_SERVER)
+    _install(engine_dir, "cpu", FAKE_SERVER)
+    engine = LocalEngine(engine_dir, start_timeout=20)
+    try:
+        url = engine.ensure_running(model, gpu=True)
+        client = LLMClient({"provider": "openai", "base_url": url + "/v1", "model": "local"})
+        assert "dev=Vulkan1 " in client.chat("s", "x")
+        assert engine.device_name == "NVIDIA GeForce RTX 3050 Laptop GPU"
+        assert "NVIDIA GeForce RTX 3050" in engine.describe()
+        # El usuario elige la integrada en Ajustes: se reinicia con esa.
+        url = engine.ensure_running(model, gpu=True, gpu_device="Intel(R) Iris(R) Xe Graphics")
+        client = LLMClient({"provider": "openai", "base_url": url + "/v1", "model": "local"})
+        assert "dev=Vulkan0 " in client.chat("s", "x")
+    finally:
+        engine.stop()

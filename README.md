@@ -62,12 +62,31 @@ Doble clic en el icono → **Ajustes**:
 - **Cómo abrir el menú**: Ctrl o Shift + clic derecho, y el atajo de teclado.
 - **Usar la tarjeta gráfica** e **Iniciar con Windows**.
 
-| Modelo | Descarga | Comentario |
-|---|---|---|
-| Gemma 3 4B — Recomendado | 2,5 GB | Buen español y rápido. Va bien con 8 GB de RAM. |
-| Llama 3.2 3B — Ligero | 2,0 GB | Para equipos con poca memoria. |
-| Qwen 2.5 7B — Mejor calidad | 4,7 GB | Mejor con 16 GB de RAM o tarjeta gráfica. |
-| Gemma 3 12B — Máxima calidad | 7,3 GB | Necesita una tarjeta gráfica potente. |
+| Modelo | Descarga | Memoria aprox. | Comentario |
+|---|---|---|---|
+| Gemma 3 4B — Recomendado | 2,5 GB | 5 GB | Buen español y rápido. Funciona en casi cualquier equipo. |
+| Llama 3.2 3B — Ligero | 2,0 GB | 4 GB | El más liviano. Para equipos con poca memoria. |
+| Gemma 4 E4B — Nuevo | 4,5 GB | 7 GB | Gemma 4 pequeño (2026). Rápido y con muy buen español. |
+| Qwen 2.5 7B — Mejor calidad | 4,7 GB | 7 GB | Mejor con 16 GB de RAM o tarjeta gráfica. |
+| Qwen 3 8B | 5,0 GB | 7 GB | Sucesor de Qwen 2.5. |
+| Qwen 3.5 9B | 6,0 GB | 9 GB | Qwen de 2026, tamaño medio. |
+| Gemma 3 12B — Máxima calidad | 7,3 GB | 10 GB | Necesita una tarjeta gráfica potente. |
+| Gemma 4 12B | 7,5 GB | 11 GB | Gemma 4 grande. Necesita buena tarjeta gráfica. |
+| Qwen 4 35B-A3B — Experto | 36 GB | 32 GB | Enorme: para equipos con 32 GB de RAM o más. |
+
+Junto a cada modelo, Ajustes indica si **cabe en tu equipo** (según tu RAM y tu tarjeta gráfica):
+
+- ✓ **Cabe bien**: funcionará con soltura.
+- ⚠ **Justo**: funcionará, pero puede ir lento.
+- ✖ **No cabe**: no se recomienda; si aun así pulsas Descargar, te pide confirmación.
+
+Los modelos que "piensan antes de responder" (Qwen 3, 3.5 y 4) se usan con el pensamiento
+desactivado para que respondan más rápido.
+
+### Tarjeta gráfica
+
+Si tu equipo tiene dos tarjetas (por ejemplo, una Intel integrada y una NVIDIA), el programa usa
+automáticamente la más potente. Puedes elegir otra en **Ajustes → Tarjeta a usar**.
 
 Los modelos se guardan en `%LOCALAPPDATA%\CorrectorIA\models`. Para no ocupar memoria, el modelo
 se descarga de la RAM tras 30 minutos sin usarlo y se vuelve a cargar solo (unos segundos) la
@@ -83,6 +102,7 @@ las instrucciones de cada opción del menú o añadir opciones nuevas:
   "provider": "local",          // "local" (motor incluido), "ollama" u "openai" (LM Studio, etc.)
   "model": "gemma3-4b",         // id del catálogo o ruta a un .gguf
   "gpu": true,
+  "gpu_device": "",            // "" = automática; o el nombre de la tarjeta, p. ej. "NVIDIA"
   "context_size": 8192,
   "idle_unload_minutes": 30,    // 0 = no liberar nunca la memoria
   "mouse_modifier": "ctrl",     // "ctrl", "shift" u "off"

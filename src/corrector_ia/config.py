@@ -86,6 +86,8 @@ DEFAULT_CONFIG = {
     "api_key": "",
     # Usar la tarjeta gráfica si existe (mucho más rápido). Si falla, se usa el procesador.
     "gpu": True,
+    # Tarjeta gráfica a usar (nombre como aparece en Ajustes). "" = la dedicada más potente.
+    "gpu_device": "",
     "context_size": 8192,
     # Minutos sin usar tras los que se libera la memoria del modelo (0 = nunca).
     "idle_unload_minutes": 30,
@@ -178,6 +180,8 @@ def validate(cfg: dict) -> None:
             raise ConfigError(f"'{key}' debe ser un número positivo.")
     if cfg.get("mouse_modifier") not in VALID_MODIFIERS:
         raise ConfigError(f"'mouse_modifier' debe ser uno de: {', '.join(sorted(VALID_MODIFIERS))}.")
+    if not isinstance(cfg.get("gpu_device"), str):
+        raise ConfigError("'gpu_device' debe ser un texto (\"\" = automática).")
     if not isinstance(cfg.get("hotkey"), str):
         raise ConfigError("'hotkey' debe ser un texto (o \"\" para desactivarlo).")
 

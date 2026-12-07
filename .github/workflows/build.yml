@@ -48,6 +48,8 @@ jobs:
 
       - name: Compilar exe, motor e instalador
         shell: pwsh
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: ./build.ps1 -Version $env:VERSION
 
       - uses: actions/upload-artifact@v4

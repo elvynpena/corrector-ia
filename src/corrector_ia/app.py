@@ -116,8 +116,10 @@ class App:
         url = self.engine.ensure_running(
             model_file, gpu=self.cfg["gpu"] if gpu is None else gpu,
             context_size=self.cfg["context_size"], on_loading=on_loading,
+            gpu_device=self.cfg.get("gpu_device", ""),
         )
-        return LLMClient({**self.cfg, "provider": "openai", "base_url": f"{url}/v1", "model": "local", "api_key": ""})
+        return LLMClient({**self.cfg, "provider": "openai", "base_url": f"{url}/v1", "model": "local", "api_key": "",
+                          "disable_thinking": True})
 
     # --------------------------------------------------------------- flujo
     def on_trigger(self) -> None:
@@ -202,7 +204,9 @@ class App:
             call(window.set_status, f"✍ Escribiendo{' con ' + where if where else ''}…")
             messages = [{"role": "system", "content": system_prompt(action)},
                         {"role": "user", "content": build_user_message(text)}]
-            result = client.stream_chat(messages, on_token=lambda t: call(window.append, t), cancel=cancel)
+            result = client.stream_chat(
+                messages, on_token=lambda t: call(window.append, t), cancel=cancel,
+                on_thinking=lambda: call(window.set_status, "🧠 El modelo está pensando antes de responder…"))
             self.engine.touch()
         except NeedModel:
             call(window.close)

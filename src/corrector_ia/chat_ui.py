@@ -185,7 +185,9 @@ class ChatWindow:
                 model=None if value == EXTERNAL else value, gpu=gpu,
                 on_loading=lambda: call(self._set_engine_label, "⏳ Cargando el modelo en memoria…"))
             call(self._refresh_engine_label)
-            result = client.stream_chat(history, on_token=lambda t: call(self._append_token, t), cancel=cancel)
+            result = client.stream_chat(
+                history, on_token=lambda t: call(self._append_token, t), cancel=cancel,
+                on_thinking=lambda: call(self._set_engine_label, "🧠 El modelo está pensando antes de responder…"))
             self.app.engine.touch()
         except (LLMError, EngineError) as e:
             call(self._finish, None, None, str(e))

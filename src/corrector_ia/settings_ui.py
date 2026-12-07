@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import threading
 import tkinter as tk
 from tkinter import filedialog, ttk
 
@@ -67,9 +68,22 @@ class SettingsWindow:
 
         # ---------------------------------------------------- Modelos
         box = ttk.LabelFrame(outer, text=" Modelo de IA ", padding=10)
-        box.pack(fill="x")
-        self.rows_frame = ttk.Frame(box)
-        self.rows_frame.pack(fill="x")
+        box.pack(fill="both", expand=True)
+        # Lista desplazable: hay más modelos de los que caben a la vez.
+        list_frame = ttk.Frame(box)
+        list_frame.pack(fill="both", expand=True)
+        self.canvas = tk.Canvas(list_frame, height=250, highlightthickness=0, borderwidth=0)
+        list_scroll = ttk.Scrollbar(list_frame, orient="vertical", command=self.canvas.yview)
+        self.canvas.configure(yscrollcommand=list_scroll.set)
+        list_scroll.pack(side="right", fill="y")
+        self.canvas.pack(side="left", fill="both", expand=True)
+        self.rows_frame = ttk.Frame(self.canvas)
+        self._rows_window = self.canvas.create_window((0, 0), window=self.rows_frame, anchor="nw")
+        self.rows_frame.bind("<Configure>", lambda _e: self.canvas.configure(scrollregion=self.canvas.bbox("all")))
+        self.canvas.bind("<Configure>", lambda e: self.canvas.itemconfigure(self._rows_window, width=e.width))
+        self.canvas.bind("<Enter>", lambda _e: self.canvas.bind_all("<MouseWheel>", self._on_wheel))
+        self.canvas.bind("<Leave>", lambda _e: self.canvas.unbind_all("<MouseWheel>"))
+        self.vram_gb = 0.0
 
         self.progress_frame = ttk.Frame(box)
         self.progress = ttk.Progressbar(self.progress_frame, mode="determinate", maximum=1000)
@@ -106,6 +120,14 @@ class SettingsWindow:
         self.gpu = tk.BooleanVar(value=bool(cfg.get("gpu", True)))
         ttk.Checkbutton(box3, variable=self.gpu,
                         text="Usar la tarjeta gráfica si hay una (mucho más rápido)").pack(anchor="w")
+        gpu_row = ttk.Frame(box3)
+        gpu_row.pack(anchor="w", fill="x", pady=(4, 2), padx=(22, 0))
+        ttk.Label(gpu_row, text="Tarjeta a usar:").pack(side="left")
+        self.gpu_device = ttk.Combobox(gpu_row, state="readonly", width=46, values=["Buscando tarjetas…"])
+        self.gpu_device.current(0)
+        self.gpu_device.pack(side="left", padx=8)
+        self._gpu_choices: list[tuple[str, str]] = []
+        threading.Thread(target=self._detect_gpus, daemon=True).start()
         self.autostart = tk.BooleanVar(value=self._autostart_enabled())
         ttk.Checkbutton(box3, variable=self.autostart, text="Iniciar Corrector IA al encender Windows").pack(anchor="w")
         self.engine_label = ttk.Label(box3, foreground="#6b7280", wraplength=700, justify="left")
@@ -125,9 +147,23 @@ class SettingsWindow:
         except OSError:
             return False
 
+    def _on_wheel(self, event) -> None:
+        self.canvas.yview_scroll(int(-event.delta / 120) or (-1 if event.delta > 0 else 1), "units")
+
+    def _download(self, info: models.ModelInfo, fit: str) -> None:
+        if fit == "no" and not self.app.ui.ask_yes_no(
+            self.app.root,
+            f"{info.name.split(' — ')[0]} NO cabe en tu equipo.\n\n"
+            f"Necesita unos {info.need_gb:.0f} GB de memoria y pesa {info.size_gb:.0f} GB. "
+            "Lo más probable es que no arranque o que vaya extremadamente lento.\n\n"
+            "¿Descargarlo de todos modos?",
+        ):
+            return
+        self.app.start_download(info)
+
     def _row_state(self):
         dl = self.app.download
-        return (self.app.cfg["model"], self.app.cfg["provider"],
+        return (self.app.cfg["model"], self.app.cfg["provider"], self.vram_gb, self.gpu.get(),
                 tuple(models.is_downloaded(m) for m in models.CATALOG),
                 dl["info"].id if dl else None)
 
@@ -146,20 +182,30 @@ class SettingsWindow:
             size = f"{info.size_gb:.1f}".replace(".", ",")
             desc = f"{info.description}  ({size} GB)"
             ttk.Label(row, text=desc, foreground="#4b5563", wraplength=520).grid(row=1, column=0, sticky="w")
-            if self.ram_gb and self.ram_gb + 0.5 < info.min_ram_gb:
-                ttk.Label(row, foreground="#b45309",
-                          text=f"Tu equipo tiene {self.ram_gb:.0f} GB de RAM; puede ir lento.").grid(
-                    row=2, column=0, sticky="w")
+            fit = models.fit_level(info, self.ram_gb, self.vram_gb if self.gpu.get() else 0.0)
+            available = self.ram_gb * 0.75 + (self.vram_gb if self.gpu.get() else 0.0)
+            extra = []
+            if self.ram_gb and fit == "no":
+                extra.append((f"✖ No cabe en tu equipo: necesita unos {info.need_gb:.0f} GB de memoria y tienes "
+                               f"unos {available:.0f} GB disponibles. No se recomienda descargarlo.", "#b91c1c"))
+            elif self.ram_gb and fit == "justo":
+                extra.append(("⚠ Justo para tu equipo: funcionará, pero puede ir lento.", "#b45309"))
+            elif self.ram_gb:
+                extra.append(("✓ Cabe bien en tu equipo.", "#15803d"))
+            if info.note:
+                extra.append((info.note, "#6b7280"))
+            for j, (text, color) in enumerate(extra, start=2):
+                ttk.Label(row, text=text, foreground=color, wraplength=520).grid(row=j, column=0, sticky="w")
 
             actions = ttk.Frame(row)
-            actions.grid(row=0, column=1, rowspan=3, sticky="e")
+            actions.grid(row=0, column=1, rowspan=2 + len(extra), sticky="e")
             active = cfg["provider"] == "local" and cfg["model"] == info.id
             if downloading == info.id:
                 ttk.Label(actions, text="Descargando…").pack(side="right")
             elif not models.is_downloaded(info):
                 state = "disabled" if downloading else "normal"
                 ttk.Button(actions, text="Descargar", state=state,
-                           command=lambda m=info: self.app.start_download(m)).pack(side="right")
+                           command=lambda m=info, f=fit: self._download(m, f)).pack(side="right")
             elif active:
                 ttk.Label(actions, text="✔ En uso", foreground="#15803d",
                           font=("Segoe UI", 10, "bold")).pack(side="right")
@@ -207,6 +253,34 @@ class SettingsWindow:
             self.engine_label["text"] = "Motor de IA en reposo (se activa al usarlo)."
         self.win.after(400, self._refresh)
 
+    def _detect_gpus(self) -> None:
+        try:
+            devices = self.app.engine.list_gpus()
+        except Exception:  # noqa: BLE001
+            devices = []
+        self.app.call_soon(self._fill_gpus, devices)
+
+    def _fill_gpus(self, devices) -> None:
+        if not self.win.winfo_exists():
+            return
+        from corrector_ia.engine import pick_device
+
+        best = pick_device(devices)
+        auto = f"Automática ({best.name})" if best else "Automática"
+        if best and not best.integrated:
+            self.vram_gb = best.memory_mib / 1024  # se usa para saber qué modelos caben
+        self._gpu_choices = [(auto, "")]
+        for d in devices:
+            label = d.name + ("  — integrada, más lenta" if d.integrated else "")
+            self._gpu_choices.append((label, d.name))
+        self.gpu_device["values"] = [label for label, _ in self._gpu_choices]
+        current = self.app.cfg.get("gpu_device", "")
+        values = [v for _, v in self._gpu_choices]
+        self.gpu_device.current(values.index(current) if current in values else 0)
+        if not devices:
+            self.gpu_device["values"] = ["No se detectaron tarjetas (se usará el procesador)"]
+            self.gpu_device.current(0)
+
     def _pick_file(self) -> None:
         path = filedialog.askopenfilename(
             parent=self.win, title="Elige un modelo .gguf",
@@ -221,6 +295,9 @@ class SettingsWindow:
             "hotkey": HOTKEYS.get(self.hotkey.get(), self.hotkey.get()),
             "gpu": bool(self.gpu.get()),
         }
+        idx = self.gpu_device.current()
+        if self._gpu_choices and 0 <= idx < len(self._gpu_choices):
+            changes["gpu_device"] = self._gpu_choices[idx][1]
         try:
             if self.autostart.get() != self._autostart_enabled():
                 autostart.set_enabled(self.autostart.get())

@@ -19,6 +19,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
 
@@ -30,6 +31,53 @@ GPU_BUILDS = ("vulkan", "cuda")
 
 class EngineError(Exception):
     pass
+
+
+@dataclass(frozen=True)
+class GpuDevice:
+    id: str          # como lo llama llama-server, p. ej. "Vulkan1"
+    name: str        # p. ej. "NVIDIA GeForce RTX 3050 Laptop GPU"
+    memory_mib: int  # memoria total que informa el controlador
+
+    @property
+    def integrated(self) -> bool:
+        return is_integrated(self.name)
+
+
+_DEVICE_RE = re.compile(r"^\s*([A-Za-z]+\d+)\s*:\s*(.+?)\s*(?:\((\d+)\s*MiB(?:,[^)]*)?\))?\s*$")
+_INTEGRATED_RE = re.compile(
+    r"Intel.*(UHD|Iris|HD Graphics)|Intel\(R\) Graphics|AMD Radeon\(TM\)( \d+M)? Graphics|Radeon Vega|"
+    r"Microsoft Basic|llvmpipe",
+    re.I,
+)
+
+
+def is_integrated(name: str) -> bool:
+    """Tarjetas integradas en el procesador: mucho más lentas para IA que una dedicada."""
+    return bool(_INTEGRATED_RE.search(name))
+
+
+def parse_devices(text: str) -> list[GpuDevice]:
+    """Lee la salida de `llama-server --list-devices`."""
+    devices = []
+    for line in text.splitlines():
+        m = _DEVICE_RE.match(line)
+        if not m or m.group(1).upper().startswith("CPU"):
+            continue
+        devices.append(GpuDevice(m.group(1), m.group(2).strip(), int(m.group(3) or 0)))
+    return devices
+
+
+def pick_device(devices: list[GpuDevice], preferred: str = "") -> GpuDevice | None:
+    """Elige la tarjeta: la que pidió el usuario o, si no, la dedicada con más memoria."""
+    if not devices:
+        return None
+    if preferred:
+        for d in devices:
+            if preferred in (d.id, d.name):
+                return d
+    dedicated = [d for d in devices if not d.integrated]
+    return max(dedicated or devices, key=lambda d: d.memory_mib)
 
 
 def default_engine_dir() -> Path:
@@ -62,6 +110,7 @@ class LocalEngine:
         self.gpu_layers: str | None = None
         self._params: tuple | None = None
         self._failed_builds: set[str] = set()
+        self._gpu_cache: dict[str, list[GpuDevice]] = {}
         self._lock = threading.RLock()
         self.last_used = time.monotonic()
         self._opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
@@ -107,11 +156,38 @@ class LocalEngine:
                 builds.append(exe.parent)
         return builds
 
+    def list_gpus(self, build_dir: Path | None = None) -> list[GpuDevice]:
+        """Tarjetas gráficas que ve el motor (vacío si no hay o no se pudieron detectar)."""
+        if build_dir is None:
+            builds = [b for b in self.available_builds(gpu=True) if b.name in GPU_BUILDS]
+            if not builds:
+                return []
+            build_dir = builds[0]
+        key = str(build_dir)
+        if key not in self._gpu_cache:
+            devices: list[GpuDevice] = []
+            try:
+                out = subprocess.run(
+                    [str(build_dir / EXE_NAME), "--list-devices"], cwd=str(build_dir),
+                    capture_output=True, text=True, errors="replace", timeout=60,
+                    creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+                )
+                if out.returncode == 0:
+                    devices = parse_devices(out.stdout + "\n" + out.stderr)
+            except (OSError, subprocess.SubprocessError) as e:
+                log.warning("No se pudieron listar las tarjetas gráficas: %s", e)
+            log.info("Tarjetas gráficas (%s): %s", build_dir.name, devices)
+            self._gpu_cache[key] = devices
+        return self._gpu_cache[key]
+
     # ------------------------------------------------------------ arranque
     def ensure_running(self, model_file: Path, gpu: bool = True, context_size: int = 8192,
-                       on_loading: Callable[[], None] | None = None) -> str:
-        """Arranca el motor con ese modelo si no está ya listo. Devuelve la URL base."""
-        params = (str(model_file), bool(gpu), int(context_size))
+                       on_loading: Callable[[], None] | None = None, gpu_device: str = "") -> str:
+        """Arranca el motor con ese modelo si no está ya listo. Devuelve la URL base.
+
+        gpu_device: nombre o id de la tarjeta a usar; "" = la dedicada más potente.
+        """
+        params = (str(model_file), bool(gpu), int(context_size), gpu_device)
         with self._lock:
             self.last_used = time.monotonic()
             if self.is_running() and self._params == params:
@@ -131,7 +207,7 @@ class LocalEngine:
             errors = []
             for build in builds:
                 try:
-                    self._start(build, Path(model_file), int(context_size))
+                    self._start(build, Path(model_file), int(context_size), gpu_device)
                     self._params = params
                     self.last_used = time.monotonic()
                     log.info("Motor listo (%s) en %s", build.name, self.base_url)
@@ -146,7 +222,7 @@ class LocalEngine:
                 + "\n\nSi el problema sigue, prueba un modelo más pequeño en Ajustes."
             )
 
-    def _start(self, build_dir: Path, model_file: Path, context_size: int) -> None:
+    def _start(self, build_dir: Path, model_file: Path, context_size: int, gpu_device: str = "") -> None:
         if not model_file.is_file():
             raise EngineError(f"No existe el archivo del modelo: {model_file}")
         port = _free_port()
@@ -161,6 +237,13 @@ class LocalEngine:
             "--jinja",
             "-ngl", "999" if gpu else "0",
         ]
+        chosen = None
+        if gpu:
+            # Usar UNA sola tarjeta: si no, el motor puede repartir el modelo con la
+            # integrada (p. ej. Intel Iris Xe), que es mucho más lenta.
+            chosen = pick_device(self.list_gpus(build_dir), gpu_device)
+            if chosen:
+                args += ["--device", chosen.id]
         log.info("Arrancando motor: %s", " ".join(args))
         log_offset = self.log_path.stat().st_size if self.log_path and self.log_path.exists() else 0
         started = time.monotonic()
@@ -196,6 +279,8 @@ class LocalEngine:
                 self.active_model = model_file
                 self.last_load_seconds = time.monotonic() - started
                 self._read_device_info(log_offset)
+                if chosen:
+                    self.device_name = chosen.name
                 return
             time.sleep(0.3)
         self._stop_locked()

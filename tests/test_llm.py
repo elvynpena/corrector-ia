@@ -173,3 +173,18 @@ def test_stream_chat_error_in_stream(server):
     client = LLMClient({"provider": "openai", "base_url": s.url + "/v1", "model": "local"})
     with pytest.raises(LLMError, match="context too long"):
         client.stream_chat([{"role": "user", "content": "x"}])
+
+
+def test_stream_chat_disables_thinking_and_reports_it(server):
+    body = _sse(
+        {"choices": [{"delta": {"reasoning_content": "Pensando..."}}]},
+        {"choices": [{"delta": {"reasoning_content": " más"}}]},
+        {"choices": [{"delta": {"content": "Listo."}}]},
+    )
+    s = server({("POST", "/v1/chat/completions"): (200, body)})
+    client = LLMClient({"provider": "openai", "base_url": s.url + "/v1", "model": "local", "disable_thinking": True})
+    thinking = []
+    result = client.stream_chat([{"role": "user", "content": "x"}], on_thinking=lambda: thinking.append(1))
+    assert result.text == "Listo."
+    assert thinking == [1]  # se avisa una sola vez
+    assert s.requests[0][2]["chat_template_kwargs"] == {"enable_thinking": False}

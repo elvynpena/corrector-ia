@@ -5,9 +5,11 @@
 # Uso (PowerShell, en la carpeta del proyecto):
 #   .\build.ps1
 #   .\build.ps1 -Version 0.2.0 -LlamaTag b12774
+# Por defecto usa la versión más nueva de llama.cpp que tenga paquetes para Windows
+# (hace falta una reciente para los modelos nuevos, como Qwen 4).
 param(
     [string]$Version = "",
-    [string]$LlamaTag = "b12774"
+    [string]$LlamaTag = "latest"
 )
 
 $ErrorActionPreference = "Stop"
@@ -43,7 +45,19 @@ New-Item -ItemType Directory -Force -Path $cache | Out-Null
 
 $headers = @{ "User-Agent" = "corrector-ia-build" }
 if ($env:GITHUB_TOKEN) { $headers["Authorization"] = "Bearer $env:GITHUB_TOKEN" }
-$release = Invoke-RestMethod -Headers $headers -Uri "https://api.github.com/repos/ggml-org/llama.cpp/releases/tags/$LlamaTag"
+function Test-WindowsAssets($rel) {
+    $names = $rel.assets | ForEach-Object { $_.name }
+    return ($names -like "*-bin-win-cpu-x64.zip") -and ($names -like "*-bin-win-vulkan-x64.zip")
+}
+if ($LlamaTag -eq "latest") {
+    $releases = Invoke-RestMethod -Headers $headers -Uri "https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=30"
+    $release = $releases | Where-Object { -not $_.prerelease -and -not $_.draft -and (Test-WindowsAssets $_) } | Select-Object -First 1
+    if (-not $release) { throw "No encontré ninguna versión reciente de llama.cpp con paquetes para Windows." }
+    $LlamaTag = $release.tag_name
+    Write-Host "Usando llama.cpp $LlamaTag"
+} else {
+    $release = Invoke-RestMethod -Headers $headers -Uri "https://api.github.com/repos/ggml-org/llama.cpp/releases/tags/$LlamaTag"
+}
 
 # Librerías de Visual C++ que llama.cpp puede necesitar (se pueden distribuir junto al programa).
 $runtimeDlls = @("msvcp140.dll", "msvcp140_1.dll", "msvcp140_2.dll", "vcruntime140.dll", "vcruntime140_1.dll", "vcomp140.dll")
