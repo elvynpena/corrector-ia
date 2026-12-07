@@ -51,8 +51,13 @@ function Test-WindowsAssets($rel) {
 }
 if ($LlamaTag -eq "latest") {
     $releases = Invoke-RestMethod -Headers $headers -Uri "https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=30"
-    $release = $releases | Where-Object { -not $_.prerelease -and -not $_.draft -and (Test-WindowsAssets $_) } | Select-Object -First 1
-    if (-not $release) { throw "No encontré ninguna versión reciente de llama.cpp con paquetes para Windows." }
+    # llama.cpp marca todas sus versiones "bNNNNN" como pre-release: no se filtran por eso.
+    $release = $releases | Where-Object { -not $_.draft -and $_.tag_name -match '^b\d+$' -and (Test-WindowsAssets $_) } |
+        Select-Object -First 1
+    if (-not $release) {
+        Write-Warning "No encontré una versión reciente con paquetes para Windows; uso b12774."
+        $release = Invoke-RestMethod -Headers $headers -Uri "https://api.github.com/repos/ggml-org/llama.cpp/releases/tags/b12774"
+    }
     $LlamaTag = $release.tag_name
     Write-Host "Usando llama.cpp $LlamaTag"
 } else {
