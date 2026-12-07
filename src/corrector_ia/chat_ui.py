@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+import platform
 import threading
 import time
 import tkinter as tk
 from tkinter import ttk
 
-from corrector_ia import APP_NAME, models
+from corrector_ia import APP_NAME, __version__, models
 from corrector_ia.engine import EngineError
 from corrector_ia.llm import LLMError
 
@@ -23,6 +24,7 @@ class ChatWindow:
         self.generating = False
         self.cancel: threading.Event | None = None
         self._current_reply: list[str] = []
+        self._warned_problem: str | None = None
 
         self.win = tk.Toplevel(app.root)
         self.win.title(f"{APP_NAME} — Chat de prueba")
@@ -42,13 +44,16 @@ class ChatWindow:
         self.model_box.bind("<<ComboboxSelected>>", lambda _e: self._on_model_change())
         self.gpu = tk.BooleanVar(value=bool(app.cfg.get("gpu", True)))
         ttk.Checkbutton(top, text="Tarjeta gráfica", variable=self.gpu,
-                        command=self._on_model_change).pack(side="left")
+                        command=self._on_gpu_toggle).pack(side="left")
         ttk.Button(top, text="Nueva conversación", command=self.clear).pack(side="right")
         self.use_btn = ttk.Button(top, text="Usar en el menú", command=self._use_for_menu)
         self.use_btn.pack(side="right", padx=6)
 
-        self.engine_label = ttk.Label(outer, foreground="#6b7280")
-        self.engine_label.pack(anchor="w", pady=(6, 4))
+        status = ttk.Frame(outer)
+        status.pack(fill="x", pady=(6, 4))
+        ttk.Button(status, text="Copiar diagnóstico", command=self._copy_diagnostics).pack(side="right")
+        self.engine_label = ttk.Label(status, foreground="#6b7280", wraplength=640, justify="left")
+        self.engine_label.pack(side="left", anchor="w")
 
         # Lo de abajo se coloca primero para que nunca quede fuera de la ventana.
         ttk.Label(
@@ -127,6 +132,45 @@ class ChatWindow:
         if value != EXTERNAL:
             threading.Thread(target=self._preload, args=(value, self.gpu.get()), daemon=True).start()
 
+    def _on_gpu_toggle(self) -> None:
+        if self.gpu.get():
+            # Volver a intentar la tarjeta aunque haya fallado antes.
+            self.app.engine.reset_gpu_failures()
+            self._warned_problem = None
+        self._on_model_change()
+
+    def _check_gpu(self, gpu: bool) -> None:
+        """Si se pidió la tarjeta gráfica y no se está usando bien, decirlo claramente."""
+        problem = self.app.engine.gpu_problem if gpu else None
+        if problem and problem != self._warned_problem:
+            self._error(f"⚠ No se está usando bien la tarjeta gráfica: {problem}.\n"
+                        "Por eso puede ir igual de lento con la casilla marcada o sin marcar. "
+                        "Pulsa «Copiar diagnóstico» y envíaselo a quien te ayuda con el programa.")
+        self._warned_problem = problem
+
+    def _copy_diagnostics(self) -> None:
+        def work():
+            try:
+                ram = self.app.winapi.total_ram_gb()
+            except Exception:  # noqa: BLE001
+                ram = 0
+            head = [f"Corrector IA {__version__} · {platform.platform()} · RAM {ram:.1f} GB",
+                    f"Tarjeta gráfica marcada: {'sí' if self.gpu.get() else 'no'} · "
+                    f"Tarjeta elegida en Ajustes: {self.app.cfg.get('gpu_device') or 'automática'}"]
+            try:
+                body = self.app.engine.diagnostics()
+            except Exception as e:  # noqa: BLE001
+                body = f"(no se pudo leer el estado del motor: {e})"
+            self.app.call_soon(self._put_clipboard, "\n".join(head) + "\n" + body)
+        threading.Thread(target=work, daemon=True).start()
+
+    def _put_clipboard(self, text: str) -> None:
+        if not self.win.winfo_exists():
+            return
+        self.win.clipboard_clear()
+        self.win.clipboard_append(text)
+        self._note("Diagnóstico copiado. Pégalo (Ctrl+V) en el mensaje para quien te ayuda.")
+
     def _preload(self, value: str, gpu: bool) -> None:
         self.app.call_soon(self._set_engine_label, "⏳ Cargando el modelo en memoria…")
         started = time.monotonic()
@@ -140,6 +184,7 @@ class ChatWindow:
             took = time.monotonic() - started
             if took > 1:
                 self.app.call_soon(self._note, f"Modelo cargado en {took:.1f} s.".replace(".", ",", 1))
+            self.app.call_soon(self._check_gpu, gpu)
         self.app.call_soon(self._refresh_engine_label)
 
     def _use_for_menu(self) -> None:
@@ -185,6 +230,8 @@ class ChatWindow:
                 model=None if value == EXTERNAL else value, gpu=gpu,
                 on_loading=lambda: call(self._set_engine_label, "⏳ Cargando el modelo en memoria…"))
             call(self._refresh_engine_label)
+            if value != EXTERNAL:
+                call(self._check_gpu, gpu)
             result = client.stream_chat(
                 history, on_token=lambda t: call(self._append_token, t), cancel=cancel,
                 on_thinking=lambda: call(self._set_engine_label, "🧠 El modelo está pensando antes de responder…"))

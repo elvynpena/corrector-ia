@@ -97,8 +97,18 @@ def test_falls_back_to_cpu_when_gpu_build_fails(tmp_path, model):
         engine.ensure_running(model, gpu=True)
         assert engine.active_build == "cpu"
         assert "no device" in log_path.read_text()
-        # La versión de GPU que falló no se vuelve a intentar.
+        # La versión de GPU que falló no se vuelve a intentar...
         assert [b.name for b in engine.available_builds(gpu=True)] == ["cpu"]
+        # ...pero se avisa claramente de que no se está usando la tarjeta, y por qué.
+        assert "no device" in engine.gpu_problem
+        assert "⚠" in engine.short_label() and "no funcionó" in engine.describe()
+        assert "Motor vulkan: falló" in engine.diagnostics()
+        # Sin pedir la tarjeta no hay nada que avisar.
+        engine.ensure_running(model, gpu=False)
+        assert engine.gpu_problem is None
+        # Al volver a marcar la casilla se reintenta la tarjeta.
+        engine.reset_gpu_failures()
+        assert [b.name for b in engine.available_builds(gpu=True)] == ["vulkan", "cpu"]
     finally:
         engine.stop()
 
@@ -186,3 +196,34 @@ def test_engine_pins_dedicated_gpu(tmp_path, model):
         assert "dev=Vulkan0 " in client.chat("s", "x")
     finally:
         engine.stop()
+
+
+def test_retries_without_choosing_device(tmp_path, model):
+    """Si el motor rechaza la tarjeta elegida, se prueba otra vez dejando que elija él."""
+    engine_dir = tmp_path / "engine"
+    picky = FAKE_SERVER.replace('port = int(', 'if "--device" in args:\n    print("error: invalid device", file=sys.stderr)\n'
+                                '    sys.exit(1)\nport = int(', 1)
+    _install(engine_dir, "vulkan", picky)
+    _install(engine_dir, "cpu", FAKE_SERVER)
+    engine = LocalEngine(engine_dir, log_path=tmp_path / "motor.log", start_timeout=20)
+    try:
+        url = engine.ensure_running(model, gpu=True)
+        assert engine.active_build == "vulkan" and engine.gpu_problem is None
+        client = LLMClient({"provider": "openai", "base_url": url + "/v1", "model": "local"})
+        assert "dev=" not in client.chat("s", "x")
+        assert "Vulkan1 = NVIDIA GeForce RTX 3050 Laptop GPU" in engine.diagnostics()
+    finally:
+        engine.stop()
+
+
+def test_gpu_problem_explains_partial_or_integrated():
+    engine = LocalEngine(start_timeout=1)
+    engine.active_build = "vulkan"
+    engine.gpu_layers = "10/29"
+    assert "10/29" in engine._gpu_problem(True, [])
+    engine.gpu_layers = "29/29"
+    engine.device_name = "Intel(R) Iris(R) Xe Graphics"
+    assert "integrada" in engine._gpu_problem(True, [])
+    engine.device_name = "NVIDIA GeForce RTX 3050 Laptop GPU"
+    assert engine._gpu_problem(True, []) is None
+    assert engine._gpu_problem(False, ["x"]) is None

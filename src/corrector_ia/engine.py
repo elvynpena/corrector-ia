@@ -110,6 +110,11 @@ class LocalEngine:
         self.gpu_layers: str | None = None
         self._params: tuple | None = None
         self._failed_builds: set[str] = set()
+        self._failure_reasons: dict[str, str] = {}
+        # Si se pidió usar la tarjeta gráfica y no se pudo, aquí queda el motivo (para avisar al usuario).
+        self.gpu_problem: str | None = None
+        self.last_args: list[str] = []
+        self._pinned = False
         self._gpu_cache: dict[str, list[GpuDevice]] = {}
         self._lock = threading.RLock()
         self.last_used = time.monotonic()
@@ -132,7 +137,9 @@ class LocalEngine:
     def short_label(self) -> str:
         if not self.is_running():
             return ""
-        return "tarjeta gráfica" if self.uses_gpu() else "procesador"
+        if self.uses_gpu():
+            return f"tarjeta gráfica ({self.device_name})" if self.device_name else "tarjeta gráfica"
+        return "procesador ⚠ (la tarjeta gráfica no funcionó)" if self.gpu_problem else "procesador"
 
     def describe(self) -> str:
         """Texto para el usuario: dónde está corriendo el modelo."""
@@ -144,6 +151,8 @@ class LocalEngine:
                 where += f", {self.gpu_layers} capas en la GPU"
         else:
             where = "procesador (CPU)"
+            if self.gpu_problem:
+                where += " — ⚠ la tarjeta gráfica no funcionó"
         load = f" · cargó en {self.last_load_seconds:.1f} s".replace(".", ",") if self.last_load_seconds else ""
         return f"Usando {where}{load}"
 
@@ -155,6 +164,45 @@ class LocalEngine:
             if exe.is_file() and name not in self._failed_builds:
                 builds.append(exe.parent)
         return builds
+
+    def reset_gpu_failures(self) -> None:
+        """Vuelve a intentar la tarjeta gráfica la próxima vez (p. ej. al marcar la casilla)."""
+        with self._lock:
+            self._failed_builds.clear()
+            self._failure_reasons.clear()
+            self._params = None if not self.uses_gpu() else self._params
+
+    def diagnostics(self) -> str:
+        """Resumen técnico para enviar al soporte cuando algo va mal."""
+        lines = [f"Carpeta del motor: {self.engine_dir}"]
+        for name in (*GPU_BUILDS, "cpu"):
+            if (self.engine_dir / name / EXE_NAME).is_file():
+                state = "falló: " + self._failure_reasons.get(name, "") if name in self._failed_builds else "ok"
+                lines.append(f"Motor {name}: {state}")
+        gpu_dirs = [self.engine_dir / n for n in GPU_BUILDS if (self.engine_dir / n / EXE_NAME).is_file()]
+        devices = self.list_gpus(gpu_dirs[0]) if gpu_dirs else []
+        lines.append("Tarjetas detectadas: " + (
+            "; ".join(f"{d.id} = {d.name} ({d.memory_mib} MiB{', integrada' if d.integrated else ''})"
+                      for d in devices) or "ninguna"))
+        lines.append("Estado: " + self.describe())
+        if self.active_model:
+            lines.append(f"Modelo: {self.active_model.name}")
+        if self.gpu_problem:
+            lines.append(f"Problema con la tarjeta: {self.gpu_problem}")
+        if self.last_args:
+            lines.append("Comando: " + " ".join(Path(a).name if os.sep in a or "/" in a else a for a in self.last_args))
+        if self.log_path and self.log_path.exists():
+            try:
+                text = self.log_path.read_bytes()[-400_000:].decode("utf-8", "replace")
+            except OSError:
+                text = ""
+            keep = re.compile(r"vulkan|cuda|device|offload|error|fail|warn|unable|cannot|load_tensors|"
+                              r"model buffer|KV|arch|ggml_|llama_model_load|Arrancando", re.I)
+            picked = [ln for ln in text.splitlines() if keep.search(ln)][-60:]
+            if picked:
+                lines.append("--- motor.log (extracto) ---")
+                lines.extend(picked)
+        return "\n".join(lines)
 
     def list_gpus(self, build_dir: Path | None = None) -> list[GpuDevice]:
         """Tarjetas gráficas que ve el motor (vacío si no hay o no se pudieron detectar)."""
@@ -206,23 +254,53 @@ class LocalEngine:
                 on_loading()
             errors = []
             for build in builds:
-                try:
-                    self._start(build, Path(model_file), int(context_size), gpu_device)
+                attempts = [True, False] if build.name in GPU_BUILDS else [False]
+                for pin in attempts:
+                    try:
+                        self._start(build, Path(model_file), int(context_size), gpu_device, pin=pin)
+                    except EngineError as e:
+                        log.warning("El motor %s no arrancó (elegir tarjeta=%s): %s", build.name, pin, e)
+                        if f"{build.name}: {e}" not in errors:
+                            errors.append(f"{build.name}: {e}")
+                        if pin and not self._pinned:
+                            break  # no se eligió tarjeta: reintentar igual no cambiaría nada
+                        continue
                     self._params = params
                     self.last_used = time.monotonic()
-                    log.info("Motor listo (%s) en %s", build.name, self.base_url)
+                    self.gpu_problem = self._gpu_problem(gpu, errors)
+                    log.info("Motor listo (%s) en %s%s", build.name, self.base_url,
+                             f" — aviso: {self.gpu_problem}" if self.gpu_problem else "")
                     return self.base_url
-                except EngineError as e:
-                    log.warning("El motor %s no arrancó: %s", build.name, e)
-                    errors.append(f"{build.name}: {e}")
-                    if build.name != "cpu":
-                        self._failed_builds.add(build.name)
+                if build.name != "cpu":
+                    self._failed_builds.add(build.name)
+                    self._failure_reasons[build.name] = errors[-1] if errors else ""
             raise EngineError(
                 "No se pudo cargar el modelo de IA.\n\n" + "\n".join(errors)
                 + "\n\nSi el problema sigue, prueba un modelo más pequeño en Ajustes."
             )
 
-    def _start(self, build_dir: Path, model_file: Path, context_size: int, gpu_device: str = "") -> None:
+    def _gpu_problem(self, gpu_requested: bool, errors: list[str]) -> str | None:
+        """Explica por qué no se está usando la tarjeta gráfica aunque se pidió (None si va bien)."""
+        if not gpu_requested:
+            return None
+        if not self.uses_gpu():
+            if errors:
+                return "el motor de tarjeta gráfica no arrancó (" + "; ".join(errors) + ")"
+            if any(n in self._failed_builds for n in GPU_BUILDS):
+                return "falló antes en esta sesión: " + "; ".join(self._failure_reasons.values())
+            return "no está instalado el motor de tarjeta gráfica"
+        if self.gpu_layers:
+            done, total = (int(x) for x in self.gpu_layers.split("/"))
+            if done == 0:
+                return "la tarjeta no cargó ninguna parte del modelo (0 capas)"
+            if done < total:
+                return f"solo cabe una parte del modelo en la tarjeta ({self.gpu_layers} capas); el resto va lento"
+        if self.device_name and is_integrated(self.device_name):
+            return f"está usando la gráfica integrada ({self.device_name}), que es casi tan lenta como el procesador"
+        return None
+
+    def _start(self, build_dir: Path, model_file: Path, context_size: int, gpu_device: str = "",
+               pin: bool = True) -> None:
         if not model_file.is_file():
             raise EngineError(f"No existe el archivo del modelo: {model_file}")
         port = _free_port()
@@ -241,10 +319,12 @@ class LocalEngine:
         if gpu:
             # Usar UNA sola tarjeta: si no, el motor puede repartir el modelo con la
             # integrada (p. ej. Intel Iris Xe), que es mucho más lenta.
-            chosen = pick_device(self.list_gpus(build_dir), gpu_device)
+            chosen = pick_device(self.list_gpus(build_dir), gpu_device) if pin else None
             if chosen:
                 args += ["--device", chosen.id]
+        self._pinned = chosen is not None
         log.info("Arrancando motor: %s", " ".join(args))
+        self.last_args = args
         log_offset = self.log_path.stat().st_size if self.log_path and self.log_path.exists() else 0
         started = time.monotonic()
 
@@ -274,17 +354,37 @@ class LocalEngine:
             code = proc.poll()
             if code is not None:
                 self.proc = None
-                raise EngineError(f"se cerró al arrancar (código {code})")
+                detail = self._last_error_line(log_offset)
+                raise EngineError(f"se cerró al arrancar (código {code})" + (f": {detail}" if detail else ""))
             if self._healthy():
                 self.active_model = model_file
                 self.last_load_seconds = time.monotonic() - started
                 self._read_device_info(log_offset)
                 if chosen:
                     self.device_name = chosen.name
+                elif gpu and not self.device_name:
+                    devices = self.list_gpus(build_dir)
+                    if len(devices) == 1:
+                        self.device_name = devices[0].name
                 return
             time.sleep(0.3)
         self._stop_locked()
         raise EngineError("tardó demasiado en cargar el modelo")
+
+    def _last_error_line(self, offset: int) -> str:
+        """La última línea de error que dejó el motor en su registro."""
+        if not self.log_path or not self.log_path.exists():
+            return ""
+        try:
+            with open(self.log_path, "rb") as f:
+                f.seek(offset)
+                text = f.read(2_000_000).decode("utf-8", "replace")
+        except OSError:
+            return ""
+        lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+        bad = [ln for ln in lines if re.search(r"error|fail|unable|cannot|invalid|no device", ln, re.I)]
+        pick = bad or lines  # si no hay una línea de error clara, la última que escribió
+        return pick[-1][:300] if pick else ""
 
     def _read_device_info(self, offset: int) -> None:
         """Lee en el registro del motor qué tarjeta gráfica usa y cuántas capas cargó en ella."""
