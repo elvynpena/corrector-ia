@@ -83,6 +83,7 @@ class ChatWindow:
         self.log.tag_configure("stats", foreground="#6b7280", font=("Segoe UI", 9), spacing3=6)
         self.log.tag_configure("note", foreground="#6b7280", font=("Segoe UI", 9, "italic"), spacing1=8)
         self.log.tag_configure("error", foreground="#b91c1c")
+        self.log.tag_configure("warn", foreground="#b45309")
 
         self._fill_models()
         self._note("Escribe algo para probar el modelo. Cada respuesta muestra su velocidad.")
@@ -142,7 +143,11 @@ class ChatWindow:
     def _check_gpu(self, gpu: bool) -> None:
         """Si se pidió la tarjeta gráfica y no se está usando bien, decirlo claramente."""
         problem = self.app.engine.gpu_problem if gpu else None
-        if problem and problem != self._warned_problem:
+        if problem and problem != self._warned_problem and self.app.engine.uses_gpu():
+            # Va en la tarjeta, pero no del todo: no es un error, solo una explicación.
+            self._write(f"ℹ Usando la tarjeta gráfica, pero {problem}.\n"
+                        "Para más velocidad usa un modelo marcado con ⚡ en Ajustes.\n", "warn")
+        elif problem and problem != self._warned_problem:
             self._error(f"⚠ No se está usando bien la tarjeta gráfica: {problem}.\n"
                         "Por eso puede ir igual de lento con la casilla marcada o sin marcar. "
                         "Pulsa «Copiar diagnóstico» y envíaselo a quien te ayuda con el programa.")

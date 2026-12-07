@@ -363,3 +363,11 @@ def fit_level(info: ModelInfo, ram_gb: float, vram_gb: float = 0.0) -> str:
     if available >= info.need_gb * 0.85:
         return "justo"
     return "no"
+
+
+def fits_in_gpu(info: ModelInfo, vram_gb: float) -> bool:
+    """True si el modelo entra entero en la tarjeta gráfica (lo más rápido).
+
+    Además del archivo hace falta ~1,2 GB para la memoria de la conversación y el motor.
+    """
+    return vram_gb > 0 and info.size_gb + 1.2 <= vram_gb

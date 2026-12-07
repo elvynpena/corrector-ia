@@ -109,8 +109,9 @@ class LocalEngine:
         self.device_name: str | None = None
         self.gpu_layers: str | None = None
         self._params: tuple | None = None
-        self._failed_builds: set[str] = set()
-        self._failure_reasons: dict[str, str] = {}
+        # Fallos por (versión del motor, modelo): que un modelo grande no quepa en la
+        # tarjeta no debe impedir usarla con los modelos pequeños.
+        self._failures: dict[tuple[str, str], str] = {}
         # Si se pidió usar la tarjeta gráfica y no se pudo, aquí queda el motivo (para avisar al usuario).
         self.gpu_problem: str | None = None
         self.last_args: list[str] = []
@@ -156,20 +157,20 @@ class LocalEngine:
         load = f" · cargó en {self.last_load_seconds:.1f} s".replace(".", ",") if self.last_load_seconds else ""
         return f"Usando {where}{load}"
 
-    def available_builds(self, gpu: bool) -> list[Path]:
+    def available_builds(self, gpu: bool, model_file: Path | None = None) -> list[Path]:
+        """Versiones del motor a probar, en orden (sin las que ya fallaron con ese modelo)."""
         order = [*GPU_BUILDS, "cpu"] if gpu else ["cpu"]
         builds = []
         for name in order:
             exe = self.engine_dir / name / EXE_NAME
-            if exe.is_file() and name not in self._failed_builds:
+            if exe.is_file() and (model_file is None or (name, str(model_file)) not in self._failures):
                 builds.append(exe.parent)
         return builds
 
     def reset_gpu_failures(self) -> None:
         """Vuelve a intentar la tarjeta gráfica la próxima vez (p. ej. al marcar la casilla)."""
         with self._lock:
-            self._failed_builds.clear()
-            self._failure_reasons.clear()
+            self._failures.clear()
             self._params = None if not self.uses_gpu() else self._params
 
     def diagnostics(self) -> str:
@@ -177,8 +178,8 @@ class LocalEngine:
         lines = [f"Carpeta del motor: {self.engine_dir}"]
         for name in (*GPU_BUILDS, "cpu"):
             if (self.engine_dir / name / EXE_NAME).is_file():
-                state = "falló: " + self._failure_reasons.get(name, "") if name in self._failed_builds else "ok"
-                lines.append(f"Motor {name}: {state}")
+                failed = [f"{Path(m).name}: {why}" for (n, m), why in self._failures.items() if n == name]
+                lines.append(f"Motor {name}: " + ("falló con " + " | ".join(failed) if failed else "ok"))
         gpu_dirs = [self.engine_dir / n for n in GPU_BUILDS if (self.engine_dir / n / EXE_NAME).is_file()]
         devices = self.list_gpus(gpu_dirs[0]) if gpu_dirs else []
         lines.append("Tarjetas detectadas: " + (
@@ -242,7 +243,7 @@ class LocalEngine:
                 return self.base_url
             self._stop_locked()
 
-            builds = self.available_builds(gpu)
+            builds = self.available_builds(gpu, Path(model_file))
             if not builds:
                 if not any((self.engine_dir / n / EXE_NAME).is_file() for n in (*GPU_BUILDS, "cpu")):
                     raise EngineError(
@@ -272,8 +273,7 @@ class LocalEngine:
                              f" — aviso: {self.gpu_problem}" if self.gpu_problem else "")
                     return self.base_url
                 if build.name != "cpu":
-                    self._failed_builds.add(build.name)
-                    self._failure_reasons[build.name] = errors[-1] if errors else ""
+                    self._failures[(build.name, str(model_file))] = errors[-1] if errors else ""
             raise EngineError(
                 "No se pudo cargar el modelo de IA.\n\n" + "\n".join(errors)
                 + "\n\nSi el problema sigue, prueba un modelo más pequeño en Ajustes."
@@ -286,15 +286,18 @@ class LocalEngine:
         if not self.uses_gpu():
             if errors:
                 return "el motor de tarjeta gráfica no arrancó (" + "; ".join(errors) + ")"
-            if any(n in self._failed_builds for n in GPU_BUILDS):
-                return "falló antes en esta sesión: " + "; ".join(self._failure_reasons.values())
+            before = [why for (n, m), why in self._failures.items()
+                      if n in GPU_BUILDS and self.active_model and m == str(self.active_model)]
+            if before:
+                return "falló antes con este modelo: " + "; ".join(before)
             return "no está instalado el motor de tarjeta gráfica"
         if self.gpu_layers:
             done, total = (int(x) for x in self.gpu_layers.split("/"))
             if done == 0:
                 return "la tarjeta no cargó ninguna parte del modelo (0 capas)"
             if done < total:
-                return f"solo cabe una parte del modelo en la tarjeta ({self.gpu_layers} capas); el resto va lento"
+                return (f"el modelo no entra entero en su memoria ({self.gpu_layers} capas en la tarjeta; "
+                        "el resto va en el procesador, que es más lento)")
         if self.device_name and is_integrated(self.device_name):
             return f"está usando la gráfica integrada ({self.device_name}), que es casi tan lenta como el procesador"
         return None
@@ -313,8 +316,12 @@ class LocalEngine:
             "-c", str(context_size),
             "-np", "1",
             "--jinja",
-            "-ngl", "999" if gpu else "0",
         ]
+        # Con tarjeta gráfica NO se fija -ngl: así el motor calcula cuántas capas caben en
+        # su memoria y deja el resto en el procesador (con -ngl 999 un modelo que no cabe
+        # entero simplemente falla).
+        if not gpu:
+            args += ["-ngl", "0"]
         chosen = None
         if gpu:
             # Usar UNA sola tarjeta: si no, el motor puede repartir el modelo con la

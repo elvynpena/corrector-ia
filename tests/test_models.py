@@ -200,3 +200,11 @@ def test_fit_level():
     assert models.fit_level(gemma, 6, 0) == "justo"
     assert models.fit_level(models.get_info("gemma4-12b"), 8, 0) == "no"
     assert models.fit_level(qwen4, 0) == "ok"  # RAM desconocida: no avisar
+
+
+def test_fits_in_gpu():
+    vram = 5994 / 1024  # RTX 3060 Laptop (6 GB)
+    assert models.fits_in_gpu(models.get_info("gemma3-4b"), vram)
+    assert models.fits_in_gpu(models.get_info("gemma4-e4b"), vram)
+    assert not models.fits_in_gpu(models.get_info("gemma3-12b"), vram)
+    assert not models.fits_in_gpu(models.get_info("gemma3-4b"), 0)

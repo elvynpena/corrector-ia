@@ -24,7 +24,7 @@ if "--list-devices" in args:
     sys.exit(0)
 port = int(args[args.index("--port") + 1])
 dev = args[args.index("--device") + 1] if "--device" in args else ""
-ngl = args[args.index("-ngl") + 1]
+ngl = args[args.index("-ngl") + 1] if "-ngl" in args else "auto"
 model = args[args.index("-m") + 1]
 
 class H(BaseHTTPRequestHandler):
@@ -97,8 +97,11 @@ def test_falls_back_to_cpu_when_gpu_build_fails(tmp_path, model):
         engine.ensure_running(model, gpu=True)
         assert engine.active_build == "cpu"
         assert "no device" in log_path.read_text()
-        # La versión de GPU que falló no se vuelve a intentar...
-        assert [b.name for b in engine.available_builds(gpu=True)] == ["cpu"]
+        # La versión de GPU que falló no se vuelve a intentar con ese modelo...
+        assert [b.name for b in engine.available_builds(gpu=True, model_file=model)] == ["cpu"]
+        # ...pero sí con otro (p. ej. uno más pequeño que quepa en la tarjeta).
+        assert [b.name for b in engine.available_builds(gpu=True, model_file=model.with_name("x.gguf"))] == [
+            "vulkan", "cpu"]
         # ...pero se avisa claramente de que no se está usando la tarjeta, y por qué.
         assert "no device" in engine.gpu_problem
         assert "⚠" in engine.short_label() and "no funcionó" in engine.describe()
@@ -108,7 +111,7 @@ def test_falls_back_to_cpu_when_gpu_build_fails(tmp_path, model):
         assert engine.gpu_problem is None
         # Al volver a marcar la casilla se reintenta la tarjeta.
         engine.reset_gpu_failures()
-        assert [b.name for b in engine.available_builds(gpu=True)] == ["vulkan", "cpu"]
+        assert [b.name for b in engine.available_builds(gpu=True, model_file=model)] == ["vulkan", "cpu"]
     finally:
         engine.stop()
 
@@ -122,7 +125,7 @@ def test_uses_gpu_build_when_it_works(tmp_path, model):
         url = engine.ensure_running(model, gpu=True)
         assert engine.uses_gpu()
         client = LLMClient({"provider": "openai", "base_url": url + "/v1", "model": "local"})
-        assert client.chat("s", "x").startswith("ngl=999")
+        assert client.chat("s", "x").startswith("ngl=auto")  # el motor decide cuántas capas caben
         # Si el usuario desactiva la GPU, se reinicia con la versión de procesador.
         engine.ensure_running(model, gpu=False)
         assert engine.active_build == "cpu"

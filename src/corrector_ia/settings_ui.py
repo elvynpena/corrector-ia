@@ -192,6 +192,13 @@ class SettingsWindow:
                 extra.append(("⚠ Justo para tu equipo: funcionará, pero puede ir lento.", "#b45309"))
             elif self.ram_gb:
                 extra.append(("✓ Cabe bien en tu equipo.", "#15803d"))
+            if self.gpu.get() and self.vram_gb and fit != "no":
+                vram = f"{self.vram_gb:.0f}"
+                if models.fits_in_gpu(info, self.vram_gb):
+                    extra.append((f"⚡ Entra entero en tu tarjeta gráfica ({vram} GB): va rápido.", "#15803d"))
+                else:
+                    extra.append((f"🐢 No entra entero en tu tarjeta gráfica ({vram} GB): una parte va en el "
+                                  "procesador y será más lento.", "#b45309"))
             if info.note:
                 extra.append((info.note, "#6b7280"))
             for j, (text, color) in enumerate(extra, start=2):
