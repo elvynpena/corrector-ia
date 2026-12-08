@@ -4,7 +4,7 @@
 #   3. Instalador con Inno Setup en dist\installer
 # Uso (PowerShell, en la carpeta del proyecto):
 #   .\build.ps1
-#   .\build.ps1 -Version 0.2.0 -LlamaTag b12774
+#   .\build.ps1 -Version 0.3.0 -LlamaTag b12774
 # Por defecto usa la versión más nueva de llama.cpp que tenga paquetes para Windows
 # (hace falta una reciente para los modelos nuevos, como Qwen 4).
 param(
